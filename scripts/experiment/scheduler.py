@@ -54,12 +54,9 @@ from .config import (
 )
 from .kubernetes import (
     Cluster,
-    _balance_workloads_across_nodes,
-    _capacity_aware_agent_assignments,
     _choose_safe_auxiliary_node,
     _preflight_pod_capacity,
     _retry_cluster_read_stage,
-    preflight,
 )
 from .metrics import (
     JaegerPortForward,
@@ -67,19 +64,24 @@ from .metrics import (
     _stop_cgroup_samplers,
 )
 from .sandbox_manager import (
-    _resolve_backend_service_endpoints,
-    _rewrite_queue_backend_endpoints,
-    ensure_appworld_data,
     ensure_workload_backends,
     prewarm_pool_sandboxes,
     prewarm_swe_sandboxes,
     stage_swe_repositories,
-    verify_appworld_data,
 )
 from .storage_provisioning import provision_storage
 from .trace_dispatcher import TraceDispatcher
 
 
+from .preflight_phase import (
+    appworld_tool_endpoint,
+    capacity_preflight,
+    cluster_preflight,
+    reserve_backends,
+    resolve_backends,
+    stage_appworld_data,
+    verify_backends,
+)
 from .queue_preparation import prepare_queue
 from .run_state import (
     Experiment,
@@ -113,13 +115,13 @@ def run(args: argparse.Namespace) -> int:
     attached_agents = list(getattr(args, "attached_agents", ()) or ())
     resume = None if attached_agents else _resume_layout(args, cluster, experiment)
     if not attached_agents:
-        _capacity_preflight(args, cluster, resume)
+        capacity_preflight(args, cluster, resume)
     identity = _run_identity(args, cluster)
-    appworld_endpoint = _appworld_tool_endpoint(args, workloads)
+    appworld_endpoint = appworld_tool_endpoint(args, workloads)
     if workloads.appworld_selected and not args.resume_existing_run:
-        _stage_appworld_data(args, cluster, workloads, targets)
+        stage_appworld_data(args, cluster, workloads, targets)
     if attached_agents:
-        _verify_backends(cluster, workloads)
+        verify_backends(cluster, workloads)
         try:
             attached_agents = resolve_attached_agents(cluster, attached_agents)
         except AttachError as exc:
@@ -130,10 +132,10 @@ def run(args: argparse.Namespace) -> int:
             "the controller will not deploy an agent or a sandbox"
         )
     else:
-        agent_nodes = _reserve_backends(
+        agent_nodes = reserve_backends(
             args, cluster, workloads, experiment, identity, resume
         )
-    backend_endpoints = _resolve_backends(args, cluster, workloads, experiment)
+    backend_endpoints = resolve_backends(args, cluster, workloads, experiment)
     if workloads.appworld_selected:
         appworld_endpoint = backend_endpoints["personal_assistant"] + "/execute"
     if not attached_agents:
@@ -284,9 +286,9 @@ def _run_backends_only(
     args: argparse.Namespace, cluster: Cluster, workloads: Workloads, targets: Targets
 ) -> int:
     """Deploy and health-check the selected workload backends, then stop."""
-    _cluster_preflight(args, cluster)
+    cluster_preflight(args, cluster)
     if workloads.appworld_selected:
-        _stage_appworld_data(args, cluster, workloads, targets)
+        stage_appworld_data(args, cluster, workloads, targets)
     ensure_workload_backends(
         cluster,
         workloads.backends,
@@ -427,88 +429,6 @@ def _resume_layout(
     return ResumeLayout(agent_nodes, pending, missing)
 
 
-def _cluster_preflight(args: argparse.Namespace, cluster: Cluster) -> None:
-    preflight(
-        cluster,
-        args.agents,
-        args.system_namespace,
-        args.openshell_namespace,
-        allow_cross_node=args.allow_cross_node,
-        kueue_namespace=args.kueue_namespace,
-        kueue_webhook_service=args.kueue_webhook_service,
-    )
-
-
-def _capacity_preflight(
-    args: argparse.Namespace,
-    cluster: Cluster,
-    resume: ResumeLayout | None,
-) -> None:
-    """Validate pod budget and immutable baseline services before mutation."""
-    if resume is not None:
-        resume_count = len(resume.pending) + len(resume.missing)
-        if resume_count:
-            resume_pending_nodes = (
-                [resume.agent_nodes[index - 1] for index in resume.pending]
-                if resume.agent_nodes
-                else []
-            )
-            # Missing slots retain the recorded balanced placement whenever a
-            # deployment plan is available. Charging every missing slot to the
-            # preferred node makes a valid multi-node resume fail its
-            # conservative pod-budget check before any mutation.
-            resume_missing_nodes = (
-                [resume.agent_nodes[index - 1] for index in resume.missing]
-                if resume.agent_nodes
-                else [args.resume_preferred_node] * len(resume.missing)
-            )
-            capacity_nodes = resume_pending_nodes + resume_missing_nodes
-            additional_by_node = {
-                node: capacity_nodes.count(node) for node in set(capacity_nodes)
-            }
-            _retry_cluster_read_stage(
-                "resume capacity preflight",
-                lambda: _preflight_pod_capacity(
-                    cluster,
-                    capacity_nodes,
-                    additional_pods_by_node=additional_by_node,
-                ),
-                args.cluster_retry_timeout,
-                args.cluster_retry_interval,
-            )
-    else:
-        backend_capacity_allowance = {
-            args.target_nodes[0]: 5
-        }  # four backends + mock LLM
-        backend_capacity_probe = _retry_cluster_read_stage(
-            "capacity placement preflight",
-            lambda: _capacity_aware_agent_assignments(
-                cluster,
-                args.agents,
-                args.target_nodes,
-                additional_pods_by_node=backend_capacity_allowance,
-            ),
-            args.cluster_retry_timeout,
-            args.cluster_retry_interval,
-        )
-        _retry_cluster_read_stage(
-            "pod capacity preflight",
-            lambda: _preflight_pod_capacity(
-                cluster,
-                backend_capacity_probe,
-                additional_pods_by_node=backend_capacity_allowance,
-            ),
-            args.cluster_retry_timeout,
-            args.cluster_retry_interval,
-        )
-    _retry_cluster_read_stage(
-        "cluster preflight",
-        lambda: _cluster_preflight(args, cluster),
-        args.cluster_retry_timeout,
-        args.cluster_retry_interval,
-    )
-
-
 def _run_identity(args: argparse.Namespace, cluster: Cluster) -> RunIdentity:
     """Derive run-scoped names and pick the node for temporary Jobs."""
     # Temporary staging/trace-driver Jobs do not mount the agent's RWO
@@ -531,42 +451,6 @@ def _run_identity(args: argparse.Namespace, cluster: Cluster) -> RunIdentity:
     )
 
 
-def _appworld_tool_endpoint(
-    args: argparse.Namespace, workloads: Workloads
-) -> str | None:
-    """Endpoint sandbox commands use to reach the AppWorld backend."""
-    # Mixed-workload runs cannot use the AppWorld-only --appworld mode, but
-    # their personal-assistant sandbox commands still call the AppWorld
-    # backend. Keep the endpoint in the sandbox network policy whenever the
-    # selected allocation contains AppWorld traces.
-    if not workloads.appworld_selected:
-        return None
-    return (
-        args.appworld_endpoint
-        or f"{workloads.backends['personal_assistant'].base_url}/execute"
-    )
-
-
-def _stage_appworld_data(
-    args: argparse.Namespace, cluster: Cluster, workloads: Workloads, targets: Targets
-) -> None:
-    """Stage or verify the AppWorld dataset the backend reads."""
-    namespace = workloads.backends["personal_assistant"].namespace
-    if args.skip_appworld_staging:
-        verify_appworld_data(
-            cluster, namespace, targets.nodes[0], args.appworld_data_pvc
-        )
-    else:
-        ensure_appworld_data(
-            cluster,
-            namespace,
-            targets.nodes[0],
-            args.appworld_data_pvc,
-            args.workspace_storage_class,
-            args.appworld_data,
-        )
-
-
 def _mock_topology(attached: bool) -> str:
     """Select a mock placement; attached agents default to one shared mock."""
     if attached and not os.environ.get("TRACE_REPLAY_MOCK_TOPOLOGY", "").strip():
@@ -584,97 +468,6 @@ def _attached_fleet(agents: list[AttachedAgent], mock: MockPlan) -> Fleet:
         warm_slots_by_node={},
         attached=agents,
     )
-
-
-def _verify_backends(cluster: Cluster, workloads: Workloads) -> None:
-    """Require a healthy existing backend for every selected workload."""
-    for workload in workloads.allocation:
-        spec = workloads.backends[workload]
-        if not cluster.run(
-            ["-n", spec.namespace, "get", "service", spec.service], check=False
-        ).strip():
-            raise RuntimeError(
-                f"backend service is missing for {workload}: {spec.namespace}/{spec.service}"
-            )
-        if cluster.run(
-            ["-n", spec.namespace, "get", "deployment", spec.name], check=False
-        ).strip():
-            cluster.wait_rollout_in(spec.namespace, spec.name)
-
-
-def _reserve_backends(
-    args: argparse.Namespace,
-    cluster: Cluster,
-    workloads: Workloads,
-    experiment: Experiment,
-    identity: RunIdentity,
-    resume: ResumeLayout | None,
-) -> list[str]:
-    """Ensure workload backends are healthy and return the agent placement."""
-    if resume is not None:
-        _verify_backends(cluster, workloads)
-        return list(resume.agent_nodes or [])
-    ensure_workload_backends(
-        cluster,
-        workloads.backends,
-        workloads.allocation,
-        identity.backend_run_id,
-        appworld_task_map=args.appworld_task_map
-        if workloads.appworld_selected
-        else None,
-        appworld_data_pvc=args.appworld_data_pvc
-        if workloads.appworld_selected
-        else None,
-    )
-    additional_pods_by_node = {args.target_nodes[0]: 1}  # run-scoped mock LLM
-    agent_nodes = _capacity_aware_agent_assignments(
-        cluster,
-        args.agents,
-        args.target_nodes,
-        additional_pods_by_node=additional_pods_by_node,
-    )
-    if (
-        len(experiment.queue) == args.agents
-        and not args.selected_agent_indices
-        and args.agent_offset == 0
-    ):
-        agent_nodes = _balance_workloads_across_nodes(experiment.queue, agent_nodes)
-    _preflight_pod_capacity(
-        cluster,
-        agent_nodes,
-        additional_pods_by_node=additional_pods_by_node,
-    )
-    return agent_nodes
-
-
-def _resolve_backends(
-    args: argparse.Namespace,
-    cluster: Cluster,
-    workloads: Workloads,
-    experiment: Experiment,
-) -> dict[str, str]:
-    """Rewrite sandbox commands to reach owned backends by ClusterIP."""
-    # OpenShell sandboxes have an isolated network namespace and do not
-    # resolve Kubernetes Service DNS names. Resolve only the selected,
-    # experiment-owned Services to ClusterIPs and use those addresses for the
-    # queued tool commands and the sandbox network policy. This avoids any
-    # cluster-wide DNS or policy changes.
-    endpoints = _resolve_backend_service_endpoints(
-        cluster, workloads.backends, workloads.allocation
-    )
-    _rewrite_queue_backend_endpoints(
-        experiment.queue,
-        workloads.backends,
-        endpoints,
-        args.out / "swe-tool-scripts",
-    )
-    experiment.runtime_payload["sessions"] = [
-        item["session"] for item in experiment.queue
-    ]
-    experiment.runtime_corpus.write_text(
-        json.dumps(experiment.runtime_payload, indent=2), encoding="utf-8"
-    )
-    return endpoints
 
 
 def _active_swe_images(
