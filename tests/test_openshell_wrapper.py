@@ -70,6 +70,27 @@ def test_wrapper_wires_workspace_gateway_and_path() -> None:
     assert "aharush-install-openssh-client" in init_names
 
 
+def test_wrapper_embeds_the_swe_ssh_adapter() -> None:
+    """A recorded SWE command map must resolve the adapter file and inline it."""
+    deployment = _deployment()
+    install_pinned_openshell_wrapper(
+        deployment,
+        "node-a",
+        "workspace-a",
+        None,
+        gateway_endpoint="https://gateway:8080",
+        swe_command_map={"abc123": ["python3", "run.py"]},
+    )
+    install = next(
+        container
+        for container in deployment["spec"]["template"]["spec"]["initContainers"]
+        if container["name"] == "aharush-install-openssh-client"
+    )
+    script = install["args"][0]
+    assert "TRACE_REPLAY_SWE_SSH_ADAPTER" in script
+    assert "__SWE_MAP_BASE64__" not in script
+
+
 def test_wrapper_marker_changes_with_gateway_endpoint() -> None:
     def marker(endpoint: str) -> str:
         deployment = _deployment()

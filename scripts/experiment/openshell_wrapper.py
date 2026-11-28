@@ -173,7 +173,12 @@ def install_pinned_openshell_wrapper(
     # so this run does not rely on a mutable image push or an unpinned package.
     ssh_install_script = render("openshell_ssh_install.sh")
     if swe_command_map:
-        adapter_path = Path(__file__).with_name("swe_ssh_adapter.cjs")
+        # The adapter ships next to the scripts package, not inside
+        # scripts/experiment; resolving it from this module's parent keeps SWE
+        # runs from failing on a path that never contained the file.
+        adapter_path = Path(__file__).resolve().parents[1] / "swe_ssh_adapter.cjs"
+        if not adapter_path.is_file():
+            raise RuntimeError(f"SWE SSH adapter is missing: {adapter_path}")
         adapter_source = adapter_path.read_text(encoding="utf-8")
         encoded_map = base64.b64encode(
             json.dumps(swe_command_map, sort_keys=True).encode()
