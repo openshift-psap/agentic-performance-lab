@@ -19,6 +19,11 @@ from trace_replay_sim.cluster_planning import (
 )
 from trace_replay_sim.mock_plan import MockPlan, mock_plan
 
+from .agent_deployment import (
+    AgentDeploymentContext,
+    clone_agent_config,
+    create_agent,
+)
 from .agent_patches import (
     install_local_mock_sidecar,
     install_plugin_compat_shim,
@@ -29,11 +34,8 @@ from .agent_patches import (
 from .config import (
     BASE_JAEGER,
     BASE_MOCK_LLM,
-    BASE_OPENCLAW,
     BASE_OPENCLAW_CONFIG,
-    EXPERIMENT_OPENCLAW_IMAGE,
     MOCK_CORPUS_CHUNK_BYTES,
-    OPENSHELL_GATEWAY_NAME,
     RESOURCE_PREFIX,
     ROOT,
     log_phase,
@@ -44,103 +46,6 @@ from .config import (
 from .kubernetes import Cluster
 from .openshell_wrapper import install_pinned_openshell_wrapper
 from .sandbox_manager import _ensure_openshell_workspace
-
-
-def _clone_config(
-    cluster: Cluster,
-    source: str,
-    target: str,
-    workspace: str,
-    *,
-    pin_sandbox: bool = True,
-    shared_workspace_pvc: str | None = None,
-    mock: MockPlan | None = None,
-    agent_index: int = 1,
-    gateway_endpoint: str | None = None,
-) -> str:
-    config = cluster.json(["-n", cluster.namespace, "get", "configmap", source])
-    for key in ("uid", "resourceVersion", "creationTimestamp", "managedFields"):
-        config.get("metadata", {}).pop(key, None)
-    config["metadata"]["name"] = target
-    config["metadata"]["labels"] = {
-        "app": target,
-        "managed-by": "trace-replay-experiment",
-    }
-    raw = json.loads(config["data"]["openclaw.json"])
-    entry = (
-        raw.setdefault("plugins", {})
-        .setdefault("entries", {})
-        .setdefault("openshell", {})
-    )
-    # Use a per-agent wrapper that injects the Kubernetes driver configuration
-    # at sandbox-create time. The OpenShell sandbox pod is created by the
-    # gateway after the workspace exists, so setting a nodeSelector only on the
-    # OpenClaw deployment does not constrain the sandbox pod itself.
-    entry["config"]["command"] = (
-        "/opt/openshell/bin/openshell-pinned"
-        if pin_sandbox
-        else "/opt/openshell/bin/openshell"
-    )
-    # The supported plugin version for the public OpenClaw image reads the
-    # workspace from OPENSHELL_WORKSPACE.  Keeping it out of plugin config also
-    # lets the init container validate the config before the plugin is installed.
-    entry["config"].pop("workspace", None)
-    # OpenClaw remote mode seeds and clears remoteWorkspaceDir on first use.
-    # Keep its two remote roots below a dedicated PVC mount so seeding cannot
-    # erase the staged SWE repository mounted at /sandbox/.openshell/workspace.
-    # These paths also exist as writable mounts before the OpenClaw plugin
-    # connects, avoiding mkdir attempts against the sandbox image filesystem.
-    entry["config"]["remoteWorkspaceDir"] = "/sandbox/openclaw/workspace"
-    entry["config"]["remoteAgentWorkspaceDir"] = "/sandbox/openclaw/agent"
-    if gateway_endpoint:
-        # Address the gateway by registered name (see OPENSHELL_GATEWAY_NAME).
-        # The name is registered in the CLI config by the gateway container's
-        # startup script, which is what lets SSH proxying (and therefore
-        # workspace seeding) work; passing the bare endpoint URL is not
-        # resolvable.  Drop any endpoint left over from the base config so the
-        # two identities cannot disagree.
-        entry["config"].pop("gatewayEndpoint", None)
-        entry["config"]["gateway"] = OPENSHELL_GATEWAY_NAME
-    # Long research traces can legitimately spend several minutes crossing
-    # repeated model/tool boundaries.  The base deployment carries a 180s
-    # sandbox timeout for ordinary interactive use; raise it only in this
-    # experiment-owned config so a long recorded session is not truncated.
-    entry["config"]["timeoutSeconds"] = int(
-        os.environ.get("TRACE_REPLAY_OPEN_SHELL_TIMEOUT_SECONDS", "900")
-    )
-    if mock:
-        for provider in raw.get("models", {}).get("providers", {}).values():
-            if isinstance(provider, dict) and provider.get("baseUrl"):
-                provider["baseUrl"] = mock.endpoint(agent_index)
-                # OpenClaw requires a credential for endpoint providers even
-                # when the in-cluster mock does not authenticate requests.
-                # Without this field it fails before contacting the simulator.
-                provider["apiKey"] = "change-me-gateway-token"
-    # The replay corpus contains deliberately long research/tool-output
-    # histories.  The experiment uses a deterministic simulator, so there is
-    # no inference-memory trade-off here; the harness must still accept the
-    # recorded context in order to measure its assembly and OpenShell path.
-    # Keep this override scoped to experiment-owned OpenClaw configs.
-    context_limit = int(os.environ.get("TRACE_REPLAY_REPLAY_CONTEXT_LENGTH", "262144"))
-    model_sets = [raw.get("agents", {}).get("defaults", {}).get("models", {})]
-    model_sets.extend(
-        agent.get("models", {})
-        for agent in raw.get("agents", {}).get("list", [])
-        if isinstance(agent, dict)
-    )
-    for models in model_sets:
-        if not isinstance(models, dict):
-            continue
-        for model_config in models.values():
-            if not isinstance(model_config, dict):
-                continue
-            params = model_config.setdefault("params", {})
-            if isinstance(params, dict):
-                params["contextLength"] = context_limit
-    rendered_config = json.dumps(raw, sort_keys=True, separators=(",", ":"))
-    config["data"]["openclaw.json"] = rendered_config
-    cluster.apply_json(config)
-    return hashlib.sha256(rendered_config.encode("utf-8")).hexdigest()
 
 
 def _ensure_openshell_client_secret(
@@ -261,27 +166,34 @@ def deploy_agents(
     if not re.fullmatch(r"\d+\.\d+\.\d+", openshell_cli_version):
         raise ValueError(f"invalid OpenShell CLI version: {openshell_cli_version!r}")
 
-    def node_for(index: int) -> str:
-        return planned_nodes[index - 1]
-
-    def global_index_for(index: int) -> int:
-        return global_indices[index - 1]
-
-    def sandbox_image_for(index: int) -> str | None:
-        return sandbox_images[index - 1] if sandbox_images is not None else None
-
-    def swe_command_map_for(index: int) -> dict[str, list[str]] | None:
-        return swe_command_maps[index - 1] if swe_command_maps is not None else None
-
-    def workspace_pvc_for(node: str) -> str | None:
-        if shared_workspace_pvcs:
-            try:
-                return shared_workspace_pvcs[node]
-            except KeyError as exc:
-                raise ValueError(
-                    f"no workspace PVC configured for target node {node}"
-                ) from exc
-        return shared_workspace_pvc
+    ctx = AgentDeploymentContext(
+        cluster=cluster,
+        reuse=reuse,
+        workspace_prefix=workspace_prefix,
+        deployment_prefix=deployment_prefix,
+        appworld_endpoint=appworld_endpoint,
+        internal_api_endpoints=internal_api_endpoints,
+        mock=mock,
+        gateway_endpoint=gateway_endpoint,
+        openshell_client_secret=openshell_client_secret,
+        allow_cross_node=allow_cross_node,
+        reuse_existing_workspaces=reuse_existing_workspaces,
+        sandbox_cpu_limit=sandbox_cpu_limit,
+        openshell_cli_version=openshell_cli_version,
+        simulated_ttft_ms=simulated_ttft_ms,
+        simulated_itl_ms=simulated_itl_ms,
+        planned_nodes=planned_nodes,
+        shared_workspace_pvc=shared_workspace_pvc,
+        shared_workspace_pvcs=shared_workspace_pvcs,
+        sandbox_images=sandbox_images,
+        swe_command_maps=swe_command_maps,
+        global_indices=global_indices,
+    )
+    node_for = ctx.node_for
+    global_index_for = ctx.global_index_for
+    sandbox_image_for = ctx.sandbox_image_for
+    swe_command_map_for = ctx.swe_command_map_for
+    workspace_pvc_for = ctx.workspace_pvc_for
 
     def pin_existing_deployment(
         name: str,
@@ -473,7 +385,7 @@ def deploy_agents(
             # (The ConfigMap is mounted only by init-config; updating it does
             # not restart an existing pod.)
             needs_restart = False
-            config_sha256 = _clone_config(
+            config_sha256 = clone_agent_config(
                 cluster,
                 BASE_OPENCLAW_CONFIG,
                 config,
@@ -564,255 +476,11 @@ def deploy_agents(
             bindings = list(pool.map(refresh_existing, range(1, agents + 1)))
         return bindings
 
-    def create_agent(index: int) -> tuple[str, str, str]:
-        target_node = node_for(index)
-        target_workspace_pvc = workspace_pvc_for(target_node)
-        global_index = global_index_for(index)
-        if reuse:
-            if deployment_prefix:
-                stem = safe_name(deployment_prefix)
-                name = f"{stem}-{global_index:02d}"
-                config = f"{stem}-config-{global_index:02d}"
-            else:
-                name = f"{RESOURCE_PREFIX}-openclaw-agent-{global_index}"
-                config = f"{RESOURCE_PREFIX}-openclaw-config-{global_index}"
-        else:
-            stem = safe_name(deployment_prefix or f"{RESOURCE_PREFIX}-openclaw-agent")
-            name = f"{stem}-{global_index:02d}"
-            config = f"{stem}-config-{global_index:02d}"
-        service = name
-        workspace = workspace_name(workspace_prefix, global_index)
-        existing = cluster.run(
-            ["-n", cluster.namespace, "get", "deployment", name], check=False
-        ).strip()
-        if reuse and existing:
-            deployment_obj = cluster.json(
-                ["-n", cluster.namespace, "get", "deployment", name]
-            )
-            labels = deployment_obj.get("metadata", {}).get("labels") or {}
-            if labels.get("managed-by") != "trace-replay-experiment":
-                raise RuntimeError(
-                    f"refusing to reuse unowned deployment {cluster.namespace}/{name}"
-                )
-            config_obj = cluster.json(
-                ["-n", cluster.namespace, "get", "configmap", config]
-            )
-            config_labels = config_obj.get("metadata", {}).get("labels") or {}
-            if config_labels.get("managed-by") != "trace-replay-experiment":
-                raise RuntimeError(
-                    f"refusing to reuse unowned ConfigMap {cluster.namespace}/{config}"
-                )
-            config_sha256 = _clone_config(
-                cluster,
-                BASE_OPENCLAW_CONFIG,
-                config,
-                workspace,
-                pin_sandbox=not allow_cross_node,
-                shared_workspace_pvc=target_workspace_pvc,
-                mock=mock,
-                agent_index=index,
-                gateway_endpoint=gateway_endpoint,
-            )
-            pin_existing_deployment(
-                name,
-                workspace,
-                target_node,
-                target_workspace_pvc,
-                index,
-                config_sha256=config_sha256,
-            )
-            cluster.run(
-                ["-n", cluster.namespace, "rollout", "restart", f"deployment/{name}"]
-            )
-            cluster.wait_rollout(name)
-            service_obj = {
-                "apiVersion": "v1",
-                "kind": "Service",
-                "metadata": {
-                    "name": service,
-                    "labels": {"app": name, "managed-by": "trace-replay-experiment"},
-                },
-                "spec": {
-                    "clusterIP": "None",
-                    "selector": {"app": name},
-                    "ports": [{"name": "gateway", "port": 18790, "targetPort": 18790}],
-                },
-            }
-            cluster.apply_json(service_obj)
-            deployed = cluster.json(
-                ["-n", cluster.namespace, "get", "deployment", name]
-            )
-            gateway = next(
-                (
-                    container
-                    for container in deployed["spec"]["template"]["spec"].get(
-                        "containers", []
-                    )
-                    if container.get("name") == "gateway"
-                ),
-                {},
-            )
-            configured_workspace = next(
-                (
-                    item.get("value")
-                    for item in gateway.get("env", [])
-                    if item.get("name") == "OPENSHELL_FLEET_WORKSPACE"
-                ),
-                None,
-            )
-            if configured_workspace:
-                workspace = str(configured_workspace)
-            if not reuse_existing_workspaces or workspace.startswith(
-                f"{RESOURCE_PREFIX}-"
-            ):
-                _ensure_openshell_workspace(
-                    cluster,
-                    name,
-                    workspace,
-                    gateway_endpoint
-                    or "http://openshell.openshell-tracesim.svc.cluster.local:8080",
-                )
-            return service, workspace, target_node
-        if existing:
-            raise RuntimeError(
-                f"refusing to modify existing fresh-run deployment {cluster.namespace}/{name}; "
-                "use a new output directory/run identity"
-            )
-        if cluster.run(
-            ["-n", cluster.namespace, "get", "configmap", config], check=False
-        ).strip():
-            raise RuntimeError(
-                f"refusing to modify existing fresh-run ConfigMap {cluster.namespace}/{config}; "
-                "use a new output directory/run identity"
-            )
-        if cluster.run(
-            ["-n", cluster.namespace, "get", "service", service], check=False
-        ).strip():
-            raise RuntimeError(
-                f"refusing to modify existing fresh-run Service {cluster.namespace}/{service}; "
-                "use a new output directory/run identity"
-            )
-        _clone_config(
-            cluster,
-            BASE_OPENCLAW_CONFIG,
-            config,
-            workspace,
-            pin_sandbox=not allow_cross_node,
-            shared_workspace_pvc=target_workspace_pvc,
-            mock=mock,
-            agent_index=index,
-            gateway_endpoint=gateway_endpoint,
-        )
-        deployment = cluster.json(
-            [
-                "-n",
-                cluster.namespace,
-                "get",
-                "deployment",
-                name if existing else BASE_OPENCLAW,
-            ]
-        )
-        for key in (
-            "uid",
-            "resourceVersion",
-            "generation",
-            "creationTimestamp",
-            "managedFields",
-            "status",
-        ):
-            deployment.get("metadata", {}).pop(key, None)
-        deployment["metadata"]["name"] = name
-        deployment["metadata"]["labels"] = {
-            "app": name,
-            "managed-by": "trace-replay-experiment",
-        }
-        spec = deployment["spec"]
-        spec["replicas"] = 1
-        spec["selector"]["matchLabels"] = {"app": name}
-        template = spec["template"]
-        template["metadata"]["labels"] = {
-            "app": name,
-            "managed-by": "trace-replay-experiment",
-        }
-        template["metadata"].setdefault("annotations", {})[
-            "trace-replay.experiment/reconciled-at"
-        ] = str(time.time())
-        if allow_cross_node:
-            template["spec"].pop("nodeSelector", None)
-        else:
-            template["spec"]["nodeSelector"] = {"kubernetes.io/hostname": target_node}
-        for volume in template["spec"].get("volumes", []):
-            if volume.get("name") == "openclaw-shell-home":
-                volume.clear()
-                volume.update({"name": "openclaw-shell-home", "emptyDir": {}})
-            if volume.get("name") == "config-template":
-                volume["configMap"] = {"name": config}
-            if volume.get("name") == "openshell-mtls" and openshell_client_secret:
-                volume.setdefault("secret", {})["secretName"] = openshell_client_secret
-        for container in template["spec"].get("containers", []):
-            if container.get("name") == "gateway":
-                container["image"] = EXPERIMENT_OPENCLAW_IMAGE
-                env = [
-                    item
-                    for item in container.setdefault("env", [])
-                    if item.get("name") != "OPENSHELL_FLEET_WORKSPACE"
-                ]
-                env.append({"name": "OPENSHELL_FLEET_WORKSPACE", "value": workspace})
-                container["env"] = env
-        for container in template["spec"].get("initContainers", []):
-            if container.get("name") == "init-config":
-                container["image"] = EXPERIMENT_OPENCLAW_IMAGE
-        install_local_mock_sidecar(
-            deployment,
-            cluster=cluster,
-            mock=mock,
-            simulated_ttft_ms=simulated_ttft_ms,
-            simulated_itl_ms=simulated_itl_ms,
-        )
-        install_plugin_compat_shim(deployment)
-        pin_openshell_cli_version(deployment, openshell_cli_version)
-        pin_openshell_plugin_version(deployment)
-        install_swe_preflight_allowlist(deployment, swe_command_map_for(index))
-        if not allow_cross_node:
-            install_pinned_openshell_wrapper(
-                deployment,
-                target_node,
-                workspace,
-                target_workspace_pvc,
-                appworld_endpoint,
-                internal_api_endpoints=internal_api_endpoints,
-                gateway_endpoint=gateway_endpoint,
-                sandbox_image=sandbox_image_for(index),
-                swe_command_map=swe_command_map_for(index),
-                sandbox_cpu_limit=sandbox_cpu_limit,
-            )
-        cluster.apply_json(deployment)
-        service_obj = {
-            "apiVersion": "v1",
-            "kind": "Service",
-            "metadata": {
-                "name": service,
-                "labels": {"app": name, "managed-by": "trace-replay-experiment"},
-            },
-            "spec": {
-                "clusterIP": "None",
-                "selector": {"app": name},
-                "ports": [{"name": "gateway", "port": 18790, "targetPort": 18790}],
-            },
-        }
-        cluster.apply_json(service_obj)
-        cluster.wait_rollout(name)
-        _ensure_openshell_workspace(
-            cluster,
-            name,
-            workspace,
-            gateway_endpoint
-            or "http://openshell.openshell-tracesim.svc.cluster.local:8080",
-        )
-        return service, workspace, target_node
+    def build(index: int) -> tuple[str, str, str]:
+        return create_agent(ctx, index, pin_existing=pin_existing_deployment)
 
     with ThreadPoolExecutor(max_workers=min(8, agents)) as pool:
-        return list(pool.map(create_agent, range(1, agents + 1)))
+        return list(pool.map(build, range(1, agents + 1)))
 
 
 def verify_agent_mock_endpoints(
