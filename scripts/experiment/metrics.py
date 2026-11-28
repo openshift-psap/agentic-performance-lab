@@ -360,38 +360,31 @@ def _epoch_from_k8s(value: str | None) -> float | None:
 def _decode_json_log_events(
     text: str, session_id: str, event_name: str
 ) -> list[dict[str, Any]]:
-    """Extract this session's AppWorld events from a pod log stream.
+    """Extract this session's events from a shared backend log stream.
 
-    The AppWorld deployment has existed in two forms: one writes a raw event
-    file, while the current deployment emits JSON events directly to stdout.
-    Keep the collector independent of that deployment detail and only retain
-    canonical tool-event objects for the requested replay session.
+    The backend may emit JSON events to stdout. Several controllers share the
+    same backend, and concurrent writes can interleave two complete events on
+    one log line. Decode every JSON object on a line instead of one object per
+    line, so an interleaved write cannot hide this run's event.
     """
     events: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder()
     for line in text.splitlines():
-        candidate = line.strip()
-        if not candidate:
-            continue
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            # Container log prefixes or wrapped JSON should not make an
-            # otherwise valid event disappear.
-            start = candidate.find("{")
-            if start < 0:
-                continue
+        cursor = line.find("{")
+        while cursor >= 0:
             try:
-                value = json.loads(candidate[start:])
+                value, offset = decoder.raw_decode(line[cursor:])
             except json.JSONDecodeError:
-                continue
-        if not isinstance(value, dict):
-            continue
-        if (
-            value.get("event") != event_name
-            or str(value.get("session_id") or "") != session_id
-        ):
-            continue
-        events.append(value)
+                # Keep any objects that already decoded earlier on this line;
+                # a truncated tail must not discard them.
+                break
+            cursor = line.find("{", cursor + offset)
+            if (
+                isinstance(value, dict)
+                and value.get("event") == event_name
+                and str(value.get("session_id") or "") == session_id
+            ):
+                events.append(value)
     return events
 
 
