@@ -231,6 +231,22 @@ flag set instead of the benchmark shorthand: explicit per-workload plan, node
 placement, storage class and access mode, gateway endpoint, and resume options.
 Use `--plan` there for the non-mutating check.
 
+### Attach an existing agent
+
+`--attach-agent` runs traces against an agent that is already deployed, without
+creating an agent or a sandbox. The controller still deploys this run's mock,
+trace Jobs, and telemetry, and it puts the agent's model endpoint back
+afterward when the manifest says `rebind: restore`. See
+`config/attached-agent.example.json` for the manifest fields.
+
+```bash
+./run.sh --execute --attach-agent config/attached-agent.example.json ...
+```
+
+Attach mode reuses the agent's own workspace and configuration, so it rejects
+workloads the controller would otherwise stage (`swebench`, `appworld`), a warm
+pool, and the sidecar mock topology.
+
 Cluster settings are flags or environment variables: `NODES` (or `--nodes`),
 `KUBECONFIG`, `THANOS_HOST` (the Thanos querier route used for CPU/memory
 collection; optional - if it is unset or unreachable, the collection manifest

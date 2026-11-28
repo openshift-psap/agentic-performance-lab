@@ -14,6 +14,8 @@ from typing import Any
 
 from trace_replay_sim.cluster_planning import parse_target_nodes, validate_agent_count
 
+from .attach import AttachError, AttachedAgent, load_attached_agents
+
 ROOT = Path(__file__).resolve().parents[2]
 
 SRC = ROOT / "src"
@@ -172,6 +174,9 @@ MOCK_CORPUS_CHUNK_BYTES = 900_000
 
 
 SANDBOX_POLL_INTERVAL_SECONDS = 2.0
+
+
+SANDBOX_REUSE_TOLERANCE_SECONDS = 5.0
 
 
 RESULT_POLL_INTERVAL_SECONDS = 3.0
@@ -421,12 +426,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="experiment output directory; not needed with --backends-only",
     )
-    parser.add_argument("--agents", type=int, default=20)
+    parser.add_argument(
+        "--agents",
+        type=int,
+        default=None,
+        help="agent slots to deploy (default 20, or the attached fleet size with --attach-agent)",
+    )
     parser.add_argument(
         "--warm-pool-size",
         type=int,
-        default=10,
-        help="number of agent-scoped OpenShell sandboxes admitted to the prewarm pool; excess agents use cold-start fallback",
+        default=None,
+        help="number of agent-scoped OpenShell sandboxes admitted to the prewarm pool (default 10; 0 with --attach-agent); excess agents use cold-start fallback",
     )
     parser.add_argument("--traces-per-workload", type=int, default=5)
     parser.add_argument(
@@ -610,6 +620,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--kubeconfig", default=os.environ.get("KUBECONFIG"))
     parser.add_argument("--jaeger", default="http://127.0.0.1:16686")
+    parser.add_argument(
+        "--attach-agent",
+        type=Path,
+        help=(
+            "JSON manifest for agents that already run; the controller deploys the "
+            "mock and the trace Jobs, never the agent or its sandbox"
+        ),
+    )
     parser.add_argument("--reuse-agents", action="store_true")
     parser.add_argument(
         "--reuse-existing-agent-prefix",
@@ -713,6 +731,35 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_attach_mode(
+    args: argparse.Namespace, agents: list[AttachedAgent]
+) -> None:
+    """Reject flags that would deploy or prewarm a fleet the run does not own."""
+    if args.backends_only:
+        raise ConfigError("--attach-agent cannot be combined with --backends-only")
+    if args.agents is not None and args.agents != len(agents):
+        raise ConfigError(
+            f"--agents={args.agents} does not match the {len(agents)} attached agents"
+        )
+    if args.reuse_agents or args.reuse_existing_agent_prefix:
+        raise ConfigError("--attach-agent cannot reuse or reconcile a deployed fleet")
+    if args.resume_existing_run:
+        raise ConfigError("--attach-agent cannot resume a deployed fleet")
+    if args.deployment_only:
+        raise ConfigError("--attach-agent has nothing to deploy")
+    if args.workspace_pvc or args.workspace_pvcs:
+        raise ConfigError("--attach-agent uses the agent's existing workspace")
+    if args.warm_pool_size not in (None, 0):
+        raise ConfigError("--attach-agent cannot prewarm a pool it does not own")
+    requested_topology = (
+        os.environ.get("TRACE_REPLAY_MOCK_TOPOLOGY", "").strip().lower()
+    )
+    if requested_topology == "sidecar":
+        raise ConfigError(
+            "--attach-agent cannot place the mock inside an agent it does not deploy"
+        )
+
+
 def parse_args(
     argv: list[str] | None = None,
     parser: argparse.ArgumentParser | None = None,
@@ -731,6 +778,18 @@ def parse_args(
         raise ConfigError("--corpus is required unless --backends-only is used")
     if not args.backends_only and args.out is None:
         raise ConfigError("--out is required unless --backends-only is used")
+    attached_agents: list[AttachedAgent] = []
+    if args.attach_agent is not None:
+        try:
+            attached_agents = load_attached_agents(args.attach_agent)
+        except AttachError as exc:
+            raise ConfigError(str(exc)) from exc
+        _validate_attach_mode(args, attached_agents)
+    if args.agents is None:
+        args.agents = len(attached_agents) if attached_agents else 20
+    if args.warm_pool_size is None:
+        args.warm_pool_size = 0 if attached_agents else 10
+    args.attached_agents = attached_agents
     try:
         validate_agent_count(args.agents)
         target_nodes = parse_target_nodes(args.node, args.nodes)

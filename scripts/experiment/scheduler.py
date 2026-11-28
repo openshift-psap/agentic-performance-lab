@@ -12,7 +12,8 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,12 @@ from .agent_manager import (
     ensure_driver_config,
     ensure_mock_llm_config,
     verify_agent_mock_endpoints,
+)
+from .attach import (
+    AttachedAgent,
+    AttachError,
+    model_endpoint_lease,
+    resolve_attached_agents,
 )
 from .cleanup import cleanup_trace_resources
 from .config import (
@@ -79,6 +86,7 @@ from .sandbox_manager import (
     stage_swe_repositories,
     verify_appworld_data,
 )
+from .sandbox_probe import PodListingCache
 from .trace_manager import (
     _swe_command_map,
     build_queue,
@@ -169,6 +177,7 @@ class Fleet:
     mock: MockPlan
     warm_pool_size: int
     warm_slots_by_node: dict[str, list[int]]
+    attached: list[AttachedAgent] = field(default_factory=list)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -189,67 +198,91 @@ def run(args: argparse.Namespace) -> int:
     experiment = _prepare_queue(args, workloads)
     if args.plan:
         return _write_plan(args, workloads, experiment)
-    resume = _resume_layout(args, cluster, experiment)
-    _capacity_preflight(args, cluster, resume)
+    attached_agents = list(getattr(args, "attached_agents", ()) or ())
+    resume = None if attached_agents else _resume_layout(args, cluster, experiment)
+    if not attached_agents:
+        _capacity_preflight(args, cluster, resume)
     identity = _run_identity(args, cluster)
     appworld_endpoint = _appworld_tool_endpoint(args, workloads)
     if workloads.appworld_selected and not args.resume_existing_run:
         _stage_appworld_data(args, cluster, workloads, targets)
-    agent_nodes = _reserve_backends(
-        args, cluster, workloads, experiment, identity, resume
-    )
+    if attached_agents:
+        _verify_backends(cluster, workloads)
+        try:
+            attached_agents = resolve_attached_agents(cluster, attached_agents)
+        except AttachError as exc:
+            raise ConfigError(str(exc)) from exc
+        agent_nodes = [agent.node for agent in attached_agents]
+        log_phase(
+            f"attach: verified {len(attached_agents)} running agent(s); "
+            "the controller will not deploy an agent or a sandbox"
+        )
+    else:
+        agent_nodes = _reserve_backends(
+            args, cluster, workloads, experiment, identity, resume
+        )
     backend_endpoints = _resolve_backends(args, cluster, workloads, experiment)
     if workloads.appworld_selected:
         appworld_endpoint = backend_endpoints["personal_assistant"] + "/execute"
-    node_groups = write_deployment_plan(
-        args,
-        workloads.allocation,
-        experiment.swe_task_images_by_agent,
-        len(experiment.queue),
-        agent_nodes,
-    )
+    if not attached_agents:
+        node_groups = write_deployment_plan(
+            args,
+            workloads.allocation,
+            experiment.swe_task_images_by_agent,
+            len(experiment.queue),
+            agent_nodes,
+        )
     mock = ensure_mock_llm_config(
         cluster,
         experiment.runtime_corpus,
         args.system_namespace,
         identity.run_stem,
         args.agents,
-        mock_topology(),
+        _mock_topology(bool(attached_agents)),
     )
     ensure_driver_config(cluster)
-    client_secret = _ensure_openshell_client_secret(
-        cluster,
-        args.openshell_client_secret_namespace or args.openshell_namespace,
-        args.openshell_client_secret,
-        f"{RESOURCE_PREFIX}-openshell-client-tls-{identity.run_hash}",
-        ROOT / "results" / "mlperf-cpu-20261111" / "oidc-private" / "access-token",
-    )
-    storage = _provision_storage(args, cluster, targets, identity, node_groups)
-    internal_endpoints = [
-        backend_endpoints[workload] for workload in workloads.allocation
-    ]
-    fleet = _deploy_fleet(
-        args,
-        cluster,
-        workloads,
-        experiment,
-        storage,
-        mock,
-        identity,
-        agent_nodes,
-        resume,
-        internal_endpoints,
-        appworld_endpoint,
-        client_secret,
-    )
-    _stage_swe(args, cluster, experiment, storage, identity, fleet)
-    fleet = _prewarm_pool(args, cluster, experiment, storage, identity, fleet)
-    if args.deployment_only:
-        log_phase(
-            "deployment-only: agents and workspace wiring are ready; trace Jobs were not created"
+    if attached_agents:
+        fleet = _attached_fleet(attached_agents, mock)
+        with ExitStack() as stack:
+            for index, agent in enumerate(fleet.attached, start=1):
+                stack.enter_context(
+                    model_endpoint_lease(cluster, agent, mock.endpoint(index))
+                )
+            _execute(args, cluster, workloads, experiment, None, fleet, identity)
+    else:
+        client_secret = _ensure_openshell_client_secret(
+            cluster,
+            args.openshell_client_secret_namespace or args.openshell_namespace,
+            args.openshell_client_secret,
+            f"{RESOURCE_PREFIX}-openshell-client-tls-{identity.run_hash}",
+            ROOT / "results" / "mlperf-cpu-20261111" / "oidc-private" / "access-token",
         )
-        return 0
-    _execute(args, cluster, workloads, experiment, storage, fleet, identity)
+        storage = _provision_storage(args, cluster, targets, identity, node_groups)
+        internal_endpoints = [
+            backend_endpoints[workload] for workload in workloads.allocation
+        ]
+        fleet = _deploy_fleet(
+            args,
+            cluster,
+            workloads,
+            experiment,
+            storage,
+            mock,
+            identity,
+            agent_nodes,
+            resume,
+            internal_endpoints,
+            appworld_endpoint,
+            client_secret,
+        )
+        _stage_swe(args, cluster, experiment, storage, identity, fleet)
+        fleet = _prewarm_pool(args, cluster, experiment, storage, identity, fleet)
+        if args.deployment_only:
+            log_phase(
+                "deployment-only: agents and workspace wiring are ready; trace Jobs were not created"
+            )
+            return 0
+        _execute(args, cluster, workloads, experiment, storage, fleet, identity)
     _write_experiment_json(args, experiment, fleet, agent_nodes)
     subprocess.run(
         [
@@ -296,6 +329,18 @@ def _select_workloads(args: argparse.Namespace) -> Workloads:
         )
         backends = load_backends(args.backend_manifest)
         validate_backends(backends, list(allocation))
+        if getattr(args, "attached_agents", None):
+            unsupported = [
+                workload
+                for workload in allocation
+                if backends[workload].benchmark in {"appworld", "swebench"}
+            ]
+            if unsupported:
+                raise ConfigError(
+                    "attach mode cannot prepare "
+                    + ", ".join(sorted(unsupported))
+                    + ": the run reuses the agent's own configuration and workspace"
+                )
         if STRICT_OWNERSHIP:
             owned_prefix = f"{RESOURCE_PREFIX}-"
             for workload in allocation:
@@ -781,6 +826,41 @@ def _stage_appworld_data(
         )
 
 
+def _mock_topology(attached: bool) -> str:
+    """Select a mock placement; attached agents default to one shared mock."""
+    if attached and not os.environ.get("TRACE_REPLAY_MOCK_TOPOLOGY", "").strip():
+        return "shared"
+    return mock_topology()
+
+
+def _attached_fleet(agents: list[AttachedAgent], mock: MockPlan) -> Fleet:
+    """Describe an attached fleet in the shape the dispatcher expects."""
+    return Fleet(
+        agent_nodes=[agent.node for agent in agents],
+        agent_bindings=[(agent.name, agent.workspace, agent.node) for agent in agents],
+        mock=mock,
+        warm_pool_size=0,
+        warm_slots_by_node={},
+        attached=agents,
+    )
+
+
+def _verify_backends(cluster: Cluster, workloads: Workloads) -> None:
+    """Require a healthy existing backend for every selected workload."""
+    for workload in workloads.allocation:
+        spec = workloads.backends[workload]
+        if not cluster.run(
+            ["-n", spec.namespace, "get", "service", spec.service], check=False
+        ).strip():
+            raise RuntimeError(
+                f"backend service is missing for {workload}: {spec.namespace}/{spec.service}"
+            )
+        if cluster.run(
+            ["-n", spec.namespace, "get", "deployment", spec.name], check=False
+        ).strip():
+            cluster.wait_rollout_in(spec.namespace, spec.name)
+
+
 def _reserve_backends(
     args: argparse.Namespace,
     cluster: Cluster,
@@ -791,19 +871,7 @@ def _reserve_backends(
 ) -> list[str]:
     """Ensure workload backends are healthy and return the agent placement."""
     if resume is not None:
-        for workload in workloads.allocation:
-            spec = workloads.backends[workload]
-            if not cluster.run(
-                ["-n", spec.namespace, "get", "svc", spec.service], check=False
-            ).strip():
-                raise RuntimeError(
-                    f"cannot resume: backend service is missing for {workload}: "
-                    f"{spec.namespace}/{spec.service}"
-                )
-            if cluster.run(
-                ["-n", spec.namespace, "get", "deployment", spec.name], check=False
-            ).strip():
-                cluster.wait_rollout_in(spec.namespace, spec.name)
+        _verify_backends(cluster, workloads)
         return list(resume.agent_nodes or [])
     ensure_workload_backends(
         cluster,
@@ -1377,7 +1445,7 @@ def _execute(
     cluster: Cluster,
     workloads: Workloads,
     experiment: Experiment,
-    storage: Storage,
+    storage: Storage | None,
     fleet: Fleet,
     identity: RunIdentity,
 ) -> None:
@@ -1418,7 +1486,7 @@ class TraceDispatcher:
         cluster: Cluster,
         workloads: Workloads,
         experiment: Experiment,
-        storage: Storage,
+        storage: Storage | None,
         fleet: Fleet,
         identity: RunIdentity,
         jaeger: JaegerPortForward,
@@ -1437,6 +1505,7 @@ class TraceDispatcher:
         self._dispatch_lock = threading.Lock()
         self._next_dispatch_at = 0.0
         self._jaeger_io_lock = threading.Lock()
+        self._sandbox_listing = PodListingCache(cluster, args.openshell_namespace)
 
     def _wait_for_job_dispatch_slot(self) -> None:
         """Rate-limit only Job admission; agent execution stays concurrent."""
@@ -1522,6 +1591,7 @@ class TraceDispatcher:
             else ((position + args.agent_offset) % len(self.fleet.agent_bindings))
         )
         agent, workspace, agent_node = self.fleet.agent_bindings[binding_index]
+        attached = self.fleet.attached[binding_index] if self.fleet.attached else None
         warm_pool_slot = (
             binding_index + 1 if binding_index < self.fleet.warm_pool_size else None
         )
@@ -1539,6 +1609,7 @@ class TraceDispatcher:
                 )
                 start = time.time()
                 if attempt > 0 and item["workload"] == "software_engineering_qa":
+                    assert self.storage is not None
                     # The preceding attempt may have edited the staged
                     # repository without moving HEAD. Recopy the pinned
                     # snapshot into this run-owned workspace before any
@@ -1596,6 +1667,12 @@ class TraceDispatcher:
                         else None
                     ),
                     client_gap_ms=args.client_gap_ms,
+                    driver_url=(
+                        attached.driver_url(args.namespace) if attached else None
+                    ),
+                    driver_model=attached.model if attached else None,
+                    driver_token=attached.token if attached else None,
+                    driver_harness=attached.harness if attached else None,
                 )
                 self._collect(
                     job,
@@ -1608,6 +1685,7 @@ class TraceDispatcher:
                     warm_pool_slot,
                     item,
                     binding_index,
+                    attached,
                 )
                 metadata_path = trace_dir / "trace.json"
                 metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1684,6 +1762,7 @@ class TraceDispatcher:
         warm_pool_slot: int | None,
         item: dict[str, Any],
         binding_index: int,
+        attached: AttachedAgent | None = None,
     ) -> None:
         """Collect one trace, restoring the owned Jaeger forward if it breaks."""
         args = self.args
@@ -1710,6 +1789,12 @@ class TraceDispatcher:
                 jaeger_supplier=self.jaeger.ensure,
                 jaeger_io_lock=self._jaeger_io_lock,
                 expected_cgroup_quota=self.experiment.tool_cgroup_quota,
+                pod_selector=attached.pod_selector if attached else None,
+                gateway_container=attached.container if attached else "gateway",
+                otel_service=(
+                    attached.jaeger_service if attached else "openclaw-gateway-shell"
+                ),
+                pod_listing=self._sandbox_listing,
             )
 
         try:
@@ -1779,6 +1864,17 @@ def _write_experiment_json(
                 ),
                 "warm_pool_size": fleet.warm_pool_size,
                 "warm_pool_policy": "agent-scoped warm reuse with measured cold-start fallback",
+                "attached_agents": [
+                    {
+                        "name": agent.name,
+                        "deployment": agent.deployment,
+                        "service": agent.service,
+                        "node": agent.node,
+                        "workspace": agent.workspace,
+                        "rebind": agent.rebind,
+                    }
+                    for agent in fleet.attached
+                ],
                 "measurement_caveat": (
                     "includes cross-node scheduling and network latency"
                     if args.allow_cross_node

@@ -17,13 +17,7 @@ from trace_replay_sim.audit_corpus import classify_session as audit_replay_sessi
 from trace_replay_sim.collect import collect as collect_prometheus
 from trace_replay_sim.collect import skipped_report as skipped_prometheus_report
 from trace_replay_sim.collect import write_report as write_prometheus_report
-from trace_replay_sim.jaeger_export import (
-    compute_timing_segments,
-    extract_per_turn,
-)
-from trace_replay_sim.jaeger_export import (
-    export as export_jaeger,
-)
+from trace_replay_sim.jaeger_export import export as export_jaeger
 from trace_replay_sim.measurement_tables import write_backend_calls
 from trace_replay_sim.per_turn_analysis import analyze as analyze_per_turn
 from trace_replay_sim.profiler_v2 import profile as profile_v2
@@ -43,17 +37,24 @@ from .config import (
     LOG,
     RESOURCE_PREFIX,
     RESULT_POLL_INTERVAL_SECONDS,
-    SANDBOX_POLL_INTERVAL_SECONDS,
     log_phase,
     safe_name,
 )
 from .kubernetes import Cluster
+from .lifecycle import annotate_first_action, classify, render
 from .metrics import (
     _collect_backend_events,
-    _epoch_from_k8s,
-    _merge_sandbox_cgroup_samples,
     _start_cgroup_sampler,
     _stop_cgroup_samplers,
+)
+from .sandbox_evidence import collect_facts
+from .sandbox_probe import PodListingCache, SandboxWatcher
+from .trace_telemetry import (
+    conversational_trace,
+    first_openshell_action_ms,
+    has_session,
+    load_traces,
+    rewrite_filtered_jaeger,
 )
 from .validation import validate_collected_trace
 
@@ -788,6 +789,10 @@ def create_trace_job(
     prewarm_only: bool = False,
     user_key: str | None = None,
     client_gap_ms: float = 0.0,
+    driver_url: str | None = None,
+    driver_model: str | None = None,
+    driver_token: str | None = None,
+    driver_harness: str | None = None,
 ) -> tuple[str, str, Path, str]:
     workload = safe_name(item["workload"])
     index = int(item["index"])
@@ -841,15 +846,17 @@ def create_trace_job(
         "--layer",
         "shell",
         "--url",
-        f"http://{agent}.{cluster.namespace}.svc.cluster.local:18790",
+        driver_url or f"http://{agent}.{cluster.namespace}.svc.cluster.local:18790",
         "--model",
-        "openclaw/perf_agent",
+        driver_model or "openclaw/perf_agent",
         "--token",
-        "change-me-gateway-token",
+        driver_token or "change-me-gateway-token",
         "--timeout",
         "1800",
         "--stream",
     ]
+    if driver_harness:
+        driver_args.extend(["--harness", driver_harness])
     if item["session"].get("client_events"):
         # The driver only plays the user: one request per recorded client
         # message.  The harness owns the tool loop in between, so a model turn
@@ -964,161 +971,264 @@ def create_trace_job(
     return job, cm, trace_dir, str(item["session"].get("session_id") or "")
 
 
-def _trace_has_session(trace: dict[str, Any], session_id: str) -> bool:
-    return session_id in json.dumps(trace, separators=(",", ":"))
+TRACE_RESULT_TIMEOUT_SECONDS = 7200
+JAEGER_EXPORT_ATTEMPTS = 3
+JAEGER_RETRY_DELAY_SECONDS = 5
 
 
-def _trace_overlaps_window(trace: dict[str, Any], start_us: int, end_us: int) -> bool:
-    for span in trace.get("spans") or []:
-        span_start = int(span.get("startTime") or 0)
-        span_end = span_start + int(span.get("duration") or 0)
-        if span_start <= end_us and span_end >= start_us:
-            return True
-    return False
-
-
-def _rewrite_filtered_jaeger(
-    trace_dir: Path, session_id: str, start_us: int, end_us: int
-) -> int:
-    traces_dir = trace_dir / "data/shell/traces"
-    raw_path = traces_dir / "raw_traces.json"
-    if not raw_path.exists():
-        return 0
-    raw = json.loads(raw_path.read_text(encoding="utf-8"))
-    edge_path = trace_dir / "data/shell/mock_edges.jsonl"
-    edge_trace_ids: set[str] = set()
-    warmup_trace_ids: set[str] = set()
-    if edge_path.exists():
-        for line in edge_path.read_text(encoding="utf-8").splitlines():
-            try:
-                edge = json.loads(line)
-                edge_trace_id = str(edge.get("trace_id") or "")
-            except json.JSONDecodeError:
-                continue
-            if edge_trace_id:
-                if edge.get("warmup"):
-                    warmup_trace_ids.add(edge_trace_id)
-                else:
-                    edge_trace_ids.add(edge_trace_id)
-    # A session can be retried, so an old mock edge is not sufficient identity.
-    # First anchor Jaeger data to this driver's session *and* execution interval.
-    # Edge IDs are only a narrowing hint; they must never reintroduce an earlier
-    # retry of the same session into this trace's telemetry.
-    interval_traces = [
-        trace
-        for trace in raw
-        if _trace_has_session(trace, session_id)
-        and _trace_overlaps_window(trace, start_us, end_us)
-    ]
-    if edge_trace_ids:
-        narrowed = [
-            trace
-            for trace in interval_traces
-            if str(trace.get("traceID") or "") in edge_trace_ids
+def _gateway_target(cluster: Cluster, selector: str) -> tuple[str, str]:
+    """Return the gateway pod name and node for this agent."""
+    line = cluster.run(
+        [
+            "-n",
+            cluster.namespace,
+            "get",
+            "pod",
+            "-l",
+            selector,
+            "-o",
+            "jsonpath={.items[0].metadata.name} {.items[0].spec.nodeName}",
         ]
-        filtered = narrowed or interval_traces
-    else:
-        filtered = interval_traces
-    warmup_filtered = [
-        trace for trace in raw if str(trace.get("traceID") or "") in warmup_trace_ids
-    ]
-    (traces_dir / "raw_traces.json").write_text(
-        json.dumps(filtered, indent=2), encoding="utf-8"
-    )
-    (traces_dir / "warmup_raw_traces.json").write_text(
-        json.dumps(warmup_filtered, indent=2), encoding="utf-8"
-    )
-    per_turn, per_tool, sessions = extract_per_turn(filtered)
-    (traces_dir / "per_turn_segments.json").write_text(
-        json.dumps(per_turn, indent=2), encoding="utf-8"
-    )
-    (traces_dir / "per_tool_segments.json").write_text(
-        json.dumps(per_tool, indent=2), encoding="utf-8"
-    )
-    (traces_dir / "session_summary.json").write_text(
-        json.dumps(sessions, indent=2), encoding="utf-8"
-    )
-    (traces_dir / "timing_segments.json").write_text(
-        json.dumps(compute_timing_segments(filtered), indent=2), encoding="utf-8"
-    )
-    return len(filtered)
+    ).strip()
+    pod, _, node = line.partition(" ")
+    return pod, node
 
 
-def _first_openshell_action_ms(trace_dir: Path) -> float | None:
-    """Return the first real OpenClaw-to-OpenShell action span."""
-    path = trace_dir / "data/shell/traces/raw_traces.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    candidates: list[tuple[int, float]] = []
-    for payload in raw if isinstance(raw, list) else []:
-        for span in payload.get("spans") or []:
-            if span.get("operationName") != "openclaw.exec":
-                continue
-            try:
-                candidates.append(
-                    (
-                        int(span.get("startTime") or 0),
-                        float(span.get("duration") or 0.0) / 1000.0,
-                    )
+def _wait_for_results(cluster: Cluster, job: str) -> tuple[str, bool]:
+    """Wait until the driver summary is written or the pod already finished."""
+    deadline = time.monotonic() + TRACE_RESULT_TIMEOUT_SECONDS
+    while time.monotonic() < deadline:
+        line = cluster.run(
+            [
+                "-n",
+                cluster.namespace,
+                "get",
+                "pod",
+                "-l",
+                f"job-name={job}",
+                "-o",
+                "jsonpath={.items[0].metadata.name} {.items[0].status.phase}",
+            ],
+            check=False,
+        ).strip()
+        pod, _, phase = line.partition(" ")
+        if pod:
+            if phase in {"Failed", "Unknown"}:
+                raise RuntimeError(
+                    f"replay pod {pod} entered {phase} before writing results"
                 )
-            except (TypeError, ValueError):
-                continue
-    return (
-        round(min(candidates, key=lambda item: item[0])[1], 3) if candidates else None
+            # A completed pod cannot be exec'd or copied from, so try the
+            # result-copy recovery path instead of polling forever.
+            if phase == "Succeeded":
+                return pod, True
+            ready = cluster.run(
+                [
+                    "-n",
+                    cluster.namespace,
+                    "exec",
+                    "-c",
+                    "result-hold",
+                    pod,
+                    "--",
+                    "sh",
+                    "-c",
+                    "test -s /results/summary.json && echo ready",
+                ],
+                check=False,
+            ).strip()
+            if ready == "ready":
+                return pod, False
+        time.sleep(RESULT_POLL_INTERVAL_SECONDS)
+    raise TimeoutError(f"timed out waiting for replay results from {job}")
+
+
+def _copy_results(cluster: Cluster, trace_dir: Path, pod: str) -> Path:
+    shell = trace_dir / "data/shell"
+    shell.mkdir(parents=True, exist_ok=True)
+    cluster.run(
+        [
+            "-n",
+            cluster.namespace,
+            "cp",
+            "-c",
+            "result-hold",
+            f"{pod}:/results/.",
+            str(shell),
+        ]
+    )
+    if not (shell / "summary.json").is_file():
+        raise RuntimeError(
+            f"replay pod {pod} completed before result collection and "
+            "no summary.json was copyable"
+        )
+    return shell
+
+
+def _acknowledge_collection(cluster: Cluster, pod: str) -> None:
+    cluster.run(
+        [
+            "-n",
+            cluster.namespace,
+            "exec",
+            "-c",
+            "result-hold",
+            pod,
+            "--",
+            "sh",
+            "-c",
+            "touch /results/.trace-replay-collector-done",
+        ]
     )
 
 
-def _conversational_trace(trace_dir: Path) -> bool:
-    """True when the trace's recorded session has zero tool calls.
+def _wait_for_job(cluster: Cluster, job: str) -> None:
+    cluster.run(
+        [
+            "-n",
+            cluster.namespace,
+            "wait",
+            "--for=condition=complete",
+            f"job/{job}",
+            f"--timeout={TRACE_RESULT_TIMEOUT_SECONDS}s",
+        ]
+    )
 
-    Conversational traces never execute an OpenShell action; their
-    sandbox-acquisition and OpenShell execution metrics are not applicable
-    and are excluded from tool-stage aggregates by the analysis layer.
-    """
+
+def _read_summary(shell: Path) -> dict[str, Any]:
     try:
-        payload = json.loads(
-            (trace_dir / "input_corpus.json").read_text(encoding="utf-8")
+        payload = json.loads((shell / "summary.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _write_lifecycle(shell: Path, lifecycle: dict[str, Any]) -> None:
+    (shell / "sandbox_lifecycle.json").write_text(
+        json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def _read_mock_edges(
+    cluster: Cluster,
+    mock_deployment: str,
+    session_id: str,
+    lock: threading.Lock | None,
+) -> str:
+    """Read this session's edges, narrowing the transfer inside the container."""
+
+    def read() -> str:
+        narrowed = cluster.run(
+            [
+                "-n",
+                cluster.namespace,
+                "exec",
+                f"deployment/{mock_deployment}",
+                "-c",
+                "mock-llm",
+                "--",
+                "sh",
+                "-c",
+                f"grep -F {shlex.quote(session_id)} /edges/mock_edges.jsonl",
+            ],
+            check=False,
         )
-    except (OSError, json.JSONDecodeError):
-        return False
-    sessions = payload.get("sessions") or []
-    if len(sessions) != 1:
-        return False
-    return not any(turn.get("tool_calls") for turn in sessions[0].get("turns") or [])
+        if narrowed.strip():
+            return narrowed
+        return cluster.run(
+            [
+                "-n",
+                cluster.namespace,
+                "exec",
+                f"deployment/{mock_deployment}",
+                "-c",
+                "mock-llm",
+                "--",
+                "cat",
+                "/edges/mock_edges.jsonl",
+            ],
+            check=False,
+        )
+
+    # The recorder is shared by all traces. Serialize only this small read so
+    # concurrent oc exec streams cannot race while the recorder is appending.
+    if lock is None:
+        return read()
+    with lock:
+        return read()
 
 
-def _warmup_openshell_span_ms(trace_dir: Path) -> float | None:
-    """Return the measured OpenShell span from the warmup request, if exported.
+def _session_edges(
+    mock_edges: str,
+    session_id: str,
+    trace_ids: set[str],
+) -> list[str]:
+    edges: list[str] = []
+    for line in mock_edges.splitlines():
+        try:
+            edge = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            edge.get("session_id") == session_id
+            and str(edge.get("trace_id") or "") in trace_ids
+        ):
+            edges.append(line)
+    return edges
 
-    The full warmup request includes model-simulator and harness time. This
-    helper isolates the OpenShell command span so it is not mislabeled as a
-    zero-cost warm reuse or as cold sandbox initialization.
-    """
-    path = trace_dir / "data/shell/traces/warmup_raw_traces.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    durations: list[float] = []
-    seen: set[str] = set()
-    for payload in raw if isinstance(raw, list) else []:
-        for span in payload.get("spans") or []:
-            if span.get("operationName") not in {"openclaw.exec", "openshell.exec"}:
-                continue
-            span_id = str(span.get("spanID") or "")
-            if span_id and span_id in seen:
-                continue
-            if span_id:
-                seen.add(span_id)
-            try:
-                durations.append(float(span.get("duration") or 0.0) / 1000.0)
-            except (TypeError, ValueError):
-                continue
-    if not durations:
-        return None
-    return round(sum(durations), 3)
+
+def _export_traces(
+    *,
+    traces: Path,
+    start: float,
+    end: float,
+    jaeger: str,
+    jaeger_supplier: Any | None,
+    jaeger_io_lock: threading.Lock | None,
+    session_id: str,
+    otel_service: str,
+) -> dict[str, Any]:
+    # The worker nodes and the local Mac are not tightly clock-synchronized.
+    # Query a bounded window around the client clock; filtering keeps only this
+    # session's trace.
+    start_dt = datetime.fromtimestamp(start - 5, timezone.utc)
+    end_dt = datetime.fromtimestamp(end + 30, timezone.utc)
+    export_summary: dict[str, Any] = {}
+    for attempt in range(1, JAEGER_EXPORT_ATTEMPTS + 1):
+        if attempt > 1:
+            time.sleep(JAEGER_RETRY_DELAY_SECONDS)
+
+        def export_current() -> dict[str, Any]:
+            current_jaeger = (
+                jaeger_supplier() if jaeger_supplier is not None else jaeger
+            )
+            return export_jaeger(
+                traces,
+                start_dt,
+                end_dt,
+                jaeger_base=current_jaeger,
+                service=otel_service,
+            )
+
+        # Jaeger export is the only serialized part of collection: holding the
+        # lock prevents one worker from restarting the shared port-forward while
+        # another queries it. Everything else stays concurrent.
+        if jaeger_io_lock is None:
+            export_summary = export_current()
+        else:
+            with jaeger_io_lock:
+                export_summary = export_current()
+        if export_summary.get("traces", 0):
+            return export_summary
+        LOG.warning(
+            "Jaeger returned no traces yet; retry %d/%d for %s",
+            attempt,
+            JAEGER_EXPORT_ATTEMPTS,
+            session_id,
+        )
+    raise RuntimeError(
+        f"Jaeger returned no shell traces for session {session_id} "
+        "after bounded retries"
+    )
 
 
 def collect_trace(
@@ -1143,745 +1253,125 @@ def collect_trace(
     jaeger_supplier: Any | None = None,
     jaeger_io_lock: threading.Lock | None = None,
     expected_cgroup_quota: str = "",
+    pod_selector: str | None = None,
+    gateway_container: str = "gateway",
+    otel_service: str = "openclaw-gateway-shell",
+    pod_listing: PodListingCache | None = None,
 ) -> None:
-    openclaw_pod = cluster.run(
-        [
-            "-n",
-            cluster.namespace,
-            "get",
-            "pod",
-            "-l",
-            f"app={agent}",
-            "-o",
-            "jsonpath={.items[0].metadata.name}",
-        ]
-    ).strip()
-    openclaw_node = cluster.run(
-        [
-            "-n",
-            cluster.namespace,
-            "get",
-            "pod",
-            openclaw_pod,
-            "-o",
-            "jsonpath={.spec.nodeName}",
-        ]
-    ).strip()
+    openclaw_pod, openclaw_node = _gateway_target(
+        cluster, pod_selector or f"app={agent}"
+    )
     cgroup_dir = trace_dir / "data/shell/prometheus/cgroup"
-    samplers = [
-        _start_cgroup_sampler(
-            cluster,
-            cluster.namespace,
-            openclaw_pod,
-            "gateway",
-            cgroup_dir / "openclaw_gateway.csv",
-        ),
-    ]
-    # The OpenShell gateway is shared across agents. Its run-level sampler is
-    # started once by main(), not inside each per-agent cgroup window.
-    lifecycle_records: dict[str, dict[str, Any]] = {}
-    lifecycle_sampler_started: set[str] = set()
-    # This flag is used by both lifecycle paths, including completed-Job recovery.
-    warm_pool_slot_ready = False
-    watcher_stop = threading.Event()
-    watcher_errors: list[str] = []
-
-    def sandbox_matches(pod: dict[str, Any], pod_name: str) -> bool:
-        """Match only this run's sandbox, without assuming pod-name syntax.
-
-        OpenShell versions have used both ``<workspace>--<id>`` and
-        ``<workspace>-<id>`` pod names.  The workspace is unique per run and
-        starts with ``trace-replay-``; checking names, labels, and annotations keeps
-        collection version-tolerant while excluding unrelated sandboxes.
-        """
-        metadata = pod.get("metadata") or {}
-        values = [pod_name]
-        values.extend(str(value) for value in (metadata.get("labels") or {}).values())
-        values.extend(
-            str(value) for value in (metadata.get("annotations") or {}).values()
-        )
-
-        # Workspace names are prefixes of OpenShell pod names.  Require a
-        # delimiter after the full workspace so workspace ``...-1`` cannot
-        # accidentally match ``...-10`` through ``...-19`` from other agents.
-        def has_workspace_boundary(value: str) -> bool:
-            start = value.find(workspace)
-            while start >= 0:
-                end = start + len(workspace)
-                if end == len(value) or not value[end].isalnum():
-                    return True
-                start = value.find(workspace, start + 1)
-            return False
-
-        return any(has_workspace_boundary(value) for value in values)
-
-    def watch_sandbox() -> None:
-        while not watcher_stop.wait(SANDBOX_POLL_INTERVAL_SECONDS):
-            try:
-                pods = cluster.json(["-n", openshell_ns, "get", "pods"])
-                for pod in pods.get("items", []):
-                    name = str(pod.get("metadata", {}).get("name") or "")
-                    spec = pod.get("spec", {})
-                    if name == "openshell-0" or not sandbox_matches(pod, name):
-                        continue
-                    metadata = pod.get("metadata", {})
-                    status = pod.get("status", {})
-                    conditions = status.get("conditions") or []
-                    ready_condition = next(
-                        (
-                            condition
-                            for condition in conditions
-                            if condition.get("type") == "Ready"
-                        ),
-                        {},
-                    )
-                    created_unix = _epoch_from_k8s(metadata.get("creationTimestamp"))
-                    ready_unix = (
-                        (
-                            _epoch_from_k8s(ready_condition.get("lastTransitionTime"))
-                            or time.time()
-                        )
-                        if ready_condition.get("status") == "True"
-                        else None
-                    )
-                    record = lifecycle_records.setdefault(
-                        name, {"pod": name, "observed_unix": time.time()}
-                    )
-                    record.update(
-                        {
-                            "node": spec.get("nodeName"),
-                            "phase": status.get("phase"),
-                            "created_unix": created_unix,
-                            "started_unix": _epoch_from_k8s(status.get("startTime")),
-                            "ready_unix": ready_unix,
-                            "ready": ready_condition.get("status") == "True",
-                            "ready_reason": ready_condition.get("reason"),
-                            "last_observed_unix": time.time(),
-                        }
-                    )
-                    # A Pending pod has no nodeName yet.  Do not abort the
-                    # watcher during that normal scheduling window; enforce the
-                    # node constraint only after Kubernetes has assigned one.
-                    assigned_node = spec.get("nodeName")
-                    expected_sandbox_node = expected_node or cluster.node
-                    if (
-                        not allow_cross_node
-                        and assigned_node
-                        and assigned_node != expected_sandbox_node
-                    ):
-                        watcher_errors.append(
-                            f"sandbox {name} scheduled on {spec.get('nodeName')}, expected {expected_sandbox_node}"
-                        )
-                        return
-                    containers = [
-                        str(item.get("name")) for item in spec.get("containers", [])
-                    ]
-                    container = (
-                        "agent"
-                        if "agent" in containers
-                        else (containers[0] if containers else "")
-                    )
-                    if (
-                        status.get("phase") == "Running"
-                        and container
-                        and name not in lifecycle_sampler_started
-                    ):
-                        sampler_path = (
-                            cgroup_dir / "sandbox_samples" / f"{safe_name(name)}.csv"
-                        )
-                        try:
-                            samplers.append(
-                                _start_cgroup_sampler(
-                                    cluster, openshell_ns, name, container, sampler_path
-                                )
-                            )
-                            lifecycle_sampler_started.add(name)
-                        except Exception:
-                            # A transient exec failure under concurrent load
-                            # must not kill the watcher: the pod stays absent
-                            # from lifecycle_sampler_started and the next poll
-                            # retries the sampler for it.
-                            pass
-            except Exception as exc:  # noqa: BLE001
-                watcher_errors.append(str(exc))
-                return
-
-    watcher = threading.Thread(
-        target=watch_sandbox, name="trace-replay-sandbox-cgroup-watcher", daemon=True
+    gateway_sampler = _start_cgroup_sampler(
+        cluster,
+        cluster.namespace,
+        openclaw_pod,
+        gateway_container,
+        cgroup_dir / "openclaw_gateway.csv",
+    )
+    watcher = SandboxWatcher(
+        cluster,
+        openshell_ns,
+        workspace,
+        cgroup_dir,
+        expected_node=expected_node,
+        allow_cross_node=allow_cross_node,
+        pod_listing=pod_listing,
     )
     watcher.start()
-    pod = ""
-    completed_before_collection = False
-    result_deadline = time.monotonic() + 7200
-    while time.monotonic() < result_deadline:
-        pod = cluster.run(
-            [
-                "-n",
-                cluster.namespace,
-                "get",
-                "pod",
-                "-l",
-                f"job-name={job}",
-                "-o",
-                "jsonpath={.items[0].metadata.name}",
-            ],
-            check=False,
-        ).strip()
-        if pod:
-            phase = cluster.run(
-                [
-                    "-n",
-                    cluster.namespace,
-                    "get",
-                    "pod",
-                    pod,
-                    "-o",
-                    "jsonpath={.status.phase}",
-                ],
-                check=False,
-            ).strip()
-            if phase in {"Failed", "Unknown"}:
-                raise RuntimeError(
-                    f"replay pod {pod} entered {phase} before writing results"
-                )
-            # A completed pod cannot be exec'd or copied from by OpenShift.
-            # Treat this as a hard collection failure rather than polling
-            # forever; the normal path keeps result-hold running until the
-            # controller acknowledges the copy below.
-            if phase == "Succeeded":
-                # Some Kubernetes runtimes can mark a multi-container Job
-                # complete during the short handoff between the driver and
-                # result-holder containers.  The result volume may still be
-                # copyable from the terminated pod, so try that recovery path
-                # before declaring the trace lost.
-                completed_before_collection = True
-                break
-            ready = cluster.run(
-                [
-                    "-n",
-                    cluster.namespace,
-                    "exec",
-                    "-c",
-                    "result-hold",
-                    pod,
-                    "--",
-                    "sh",
-                    "-c",
-                    "test -s /results/summary.json && echo ready",
-                ],
-                check=False,
-            ).strip()
-            if ready == "ready":
-                break
-        time.sleep(RESULT_POLL_INTERVAL_SECONDS)
-    else:
-        raise TimeoutError(f"timed out waiting for replay results from {job}")
-
-    shell = trace_dir / "data/shell"
-    shell.mkdir(parents=True, exist_ok=True)
-    cluster.run(
-        [
-            "-n",
-            cluster.namespace,
-            "cp",
-            "-c",
-            "result-hold",
-            f"{pod}:/results/.",
-            str(shell),
-        ]
-    )
-    if not (shell / "summary.json").is_file():
-        raise RuntimeError(
-            f"replay pod {pod} completed before result collection and no summary.json was copyable"
-        )
-    if not completed_before_collection:
-        cluster.run(
-            [
-                "-n",
-                cluster.namespace,
-                "exec",
-                "-c",
-                "result-hold",
-                pod,
-                "--",
-                "sh",
-                "-c",
-                "touch /results/.trace-replay-collector-done",
-            ]
-        )
+    try:
+        pod, completed_before_collection = _wait_for_results(cluster, job)
+        shell = _copy_results(cluster, trace_dir, pod)
+        if not completed_before_collection:
+            _acknowledge_collection(cluster, pod)
+            _wait_for_job(cluster, job)
+    finally:
         try:
-            cluster.run(
-                [
-                    "-n",
-                    cluster.namespace,
-                    "wait",
-                    "--for=condition=complete",
-                    f"job/{job}",
-                    "--timeout=7200s",
-                ]
-            )
+            _stop_cgroup_samplers([gateway_sampler])
         finally:
-            watcher_stop.set()
-            watcher.join(timeout=5)
-            _stop_cgroup_samplers(samplers)
-            _merge_sandbox_cgroup_samples(cgroup_dir, expected_cgroup_quota)
-    else:
-        watcher_stop.set()
-        watcher.join(timeout=5)
-        _stop_cgroup_samplers(samplers)
-        _merge_sandbox_cgroup_samples(cgroup_dir, expected_cgroup_quota)
-        ready_records = [
-            record
-            for record in lifecycle_records.values()
-            if record.get("ready")
-            and record.get("created_unix")
-            and record.get("ready_unix")
-        ]
-        driver_summary = {}
-        try:
-            driver_summary = json.loads(
-                (shell / "summary.json").read_text(encoding="utf-8")
-            )
-        except (OSError, json.JSONDecodeError):
-            pass
-        warmup = driver_summary.get("warmup") or {}
-        warmup_start = float(warmup.get("start_unix") or 0.0)
-        warmup_end = float(warmup.get("end_unix") or 0.0)
-        warmup_ms = float(warmup.get("duration_ms") or 0.0)
-        created_during_warmup = bool(
-            ready_records
-            and warmup_start
-            and warmup_end
-            and warmup_start - 1.0
-            <= float(ready_records[0]["created_unix"])
-            <= warmup_end + 1.0
-        )
-        warmup_succeeded = warmup.get("ok") is True
-        driver_ok = int(driver_summary.get("ok") or 0) > 0
-        created_to_ready_ms = (
-            round(
-                max(
-                    0.0,
-                    ready_records[0]["ready_unix"] - ready_records[0]["created_unix"],
-                )
-                * 1000.0,
-                3,
-            )
-            if ready_records
-            else None
-        )
-        # Keep the one-time pool-fill request separate from the measured
-        # trace path.  A sandbox that was already ready must not appear as
-        # seconds of "sandbox init" in the first turn waterfall; its actual
-        # OpenShell tool execution is measured independently.
-        sandbox_reuse_ms: float | None = None
-        # Pool-fill evidence is durable run state. The per-trace watcher starts
-        # after pool fill, so it cannot observe the already-ready sandbox itself.
-        # Pool size is global; only this agent's assigned slot can establish
-        # warm reuse. A partial pool must leave unassigned agents cold.
-        warm_pool_slot_ready = warm_pool_slot is not None
-        try:
-            pool_evidence = json.loads(
-                (trace_dir.parent.parent / "warm_pool_evidence.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            warm_pool_slot_ready = warm_pool_slot is not None and any(
-                isinstance(record, dict)
-                and record.get("status") == "ready"
-                and record.get("agent") == agent
-                and record.get("workspace") == workspace
-                for record in pool_evidence
-            )
-        except (OSError, json.JSONDecodeError):
-            pass
-        if prewarm_requested:
-            if ready_records:
-                readiness_evidence = "sandbox_pod_ready_observed_during_pool_prewarm"
-                lifecycle_status = "ready" if warmup_succeeded else "not_ready"
-                provisioning_mode = (
-                    "cold_pool_fill" if created_during_warmup else "warm_reused"
-                )
-            elif not lifecycle_records and warmup_succeeded:
-                # OpenShell can reuse an already-running agent-scoped sandbox.
-                # The harmless prewarm exec is direct evidence of readiness;
-                # no new pod is expected in this case.
-                readiness_evidence = "successful_open_shell_prewarm_no_new_pod"
-                lifecycle_status = "ready"
-                provisioning_mode = "warm_reused"
-            else:
-                readiness_evidence = "sandbox_pod_not_ready"
-                lifecycle_status = "not_ready"
-                provisioning_mode = "warm_pool_unavailable"
-            sandbox_init_ms = 0.0
-            sandbox_reuse_ms = None
-            if provisioning_mode == "warm_reused":
-                sandbox_init_measurement = (
-                    "already-ready warm reuse; cold sandbox initialization is absent from the measured trace path; "
-                    "OpenShell tool execution measured separately"
-                )
-            else:
-                sandbox_init_measurement = "sandbox filled before the measured trace; one-time pool-fill cost is in prewarm_request_ms"
-            prewarm_status = "measured" if warmup_ms > 0 else "missing"
-        elif warm_pool_slot_ready:
-            # Pool fill completed before dispatch and would have raised on failure.
-            # The per-trace watcher starts after that fill, so it cannot be required
-            # to rediscover the already-ready sandbox.
-            # This preserves the distinction from a true cold fallback.
+            watcher.stop(expected_cgroup_quota)
 
-            readiness_evidence = "verified_ready_pool_slot_before_measured_trace"
-            lifecycle_status = "ready" if driver_ok else "not_ready"
-            provisioning_mode = "warm_reused"
-            sandbox_init_ms = 0.0
-            sandbox_reuse_ms = None
-            sandbox_init_measurement = "sandbox pool filled before measured request; request-to-first-action is separate"
-            prewarm_status = "measured"
-        elif ready_records:
-            # No pool slot was available. The first real tool call created a
-            # sandbox, so retain Kubernetes create-to-ready as the cold-start
-            # measurement instead of silently labeling the trace warm.
-            readiness_evidence = "sandbox_pod_ready_observed_without_prewarm"
-            lifecycle_status = "ready" if driver_ok else "not_ready"
-            provisioning_mode = "cold_fallback"
-            sandbox_init_ms = created_to_ready_ms or 0.0
-            sandbox_reuse_ms = None
-            sandbox_init_measurement = (
-                "Kubernetes sandbox pod create-to-ready after warm-pool exhaustion"
-            )
-            prewarm_status = "not_requested"
-        elif not lifecycle_records and driver_ok:
-            # An existing agent-scoped sandbox can still be reused even when
-            # this trace was admitted after the ten warm slots. In that case
-            # the successful tool path is the readiness evidence and no cold
-            # lifecycle interval is fabricated.
-            readiness_evidence = "successful_open_shell_tool_no_new_pod"
-            lifecycle_status = "ready"
-            provisioning_mode = "warm_reused_without_prewarm"
-            sandbox_init_ms = 0.0
-            sandbox_reuse_ms = 0.0
-            sandbox_init_measurement = (
-                "existing agent-scoped sandbox reused without synthetic prewarm; "
-                "OpenShell tool execution measured separately"
-            )
-            prewarm_status = "not_requested"
-        else:
-            readiness_evidence = "sandbox_pod_not_ready"
-            lifecycle_status = "not_ready"
-            provisioning_mode = "cold_fallback_unobserved"
-            sandbox_init_ms = 0.0
-            sandbox_reuse_ms = None
-            sandbox_init_measurement = "missing sandbox lifecycle evidence"
-            prewarm_status = "not_requested"
-        lifecycle = {
-            "schema": "agentic.trace-replay.sandbox-lifecycle.v1",
-            "status": lifecycle_status,
-            "prewarm_requested": prewarm_requested,
-            "prewarm_status": prewarm_status,
-            "prewarm_start_unix": warmup_start or None,
-            "prewarm_end_unix": warmup_end or None,
-            "prewarm_request_ms": round(warmup_ms, 3) if warmup_ms > 0 else None,
-            "sandbox_init_ms": sandbox_init_ms,
-            "sandbox_reuse_ms": sandbox_reuse_ms,
-            "sandbox_init_measurement": sandbox_init_measurement,
-            "provisioning_mode": provisioning_mode,
-            "warm_pool_size": warm_pool_size,
-            "warm_pool_slot": warm_pool_slot,
-            "readiness_evidence": readiness_evidence,
-            "workspace": workspace,
-            "target_node": expected_node
-            or (cluster.node if not allow_cross_node else "cross-node-allowed"),
-            "openclaw_node": openclaw_node,
-            "created_unix": ready_records[0]["created_unix"] if ready_records else None,
-            "ready_unix": ready_records[0]["ready_unix"] if ready_records else None,
-            "created_to_ready_ms": created_to_ready_ms,
-            "pods": sorted(
-                lifecycle_records.values(), key=lambda item: item.get("pod", "")
-            ),
-        }
-        (trace_dir / "data/shell/sandbox_lifecycle.json").write_text(
-            json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8"
-        )
-    if "lifecycle" not in locals():
-        # Build lifecycle evidence whenever the collection branch above did
-        # not initialize it.  This covers both completed-pod recovery and the
-        # normal live result-holder path, while keeping one schema for every
-        # trace.
-        ready_records = [
-            record
-            for record in lifecycle_records.values()
-            if record.get("ready")
-            and record.get("created_unix")
-            and record.get("ready_unix")
-        ]
-        try:
-            recovered_summary = json.loads(
-                (shell / "summary.json").read_text(encoding="utf-8")
-            )
-        except (OSError, json.JSONDecodeError):
-            recovered_summary = {}
-        recovered_warmup = recovered_summary.get("warmup") or {}
-        recovered_warmup_start = float(recovered_warmup.get("start_unix") or 0.0)
-        recovered_warmup_end = float(recovered_warmup.get("end_unix") or 0.0)
-        recovered_warmup_ms = float(recovered_warmup.get("duration_ms") or 0.0)
-        recovered_warmup_ok = recovered_warmup.get("ok") is True
-        recovered_driver_ok = int(recovered_summary.get("ok") or 0) > 0
-        recovered_created_to_ready_ms = (
-            round(
-                max(
-                    0.0,
-                    ready_records[0]["ready_unix"] - ready_records[0]["created_unix"],
-                )
-                * 1000.0,
-                3,
-            )
-            if ready_records
-            else None
-        )
-        if prewarm_requested:
-            lifecycle_status = (
-                "ready" if recovered_warmup_ok or recovered_driver_ok else "not_ready"
-            )
-            provisioning_mode = (
-                "warm_reused"
-                if recovered_warmup_ok and not ready_records
-                else "cold_pool_fill"
-            )
-            sandbox_init_ms = 0.0
-            sandbox_reuse_ms = None
-            sandbox_init_measurement = "completed-pod recovery after prewarm; cold sandbox initialization is outside the measured trace path"
-            prewarm_status = "measured" if recovered_warmup_ms > 0 else "missing"
-            readiness_evidence = "completed_pod_result_copy_after_prewarm"
-        elif warm_pool_slot is not None:
-            lifecycle_status = "ready" if recovered_driver_ok else "not_ready"
-            provisioning_mode = "warm_reused"
-            sandbox_init_ms = 0.0
-            sandbox_reuse_ms = None
-            sandbox_init_measurement = (
-                "completed-pod recovery after a verified ready pool slot"
-            )
-            prewarm_status = "measured"
-            readiness_evidence = "completed_pod_result_copy_after_ready_pool_fill"
-        else:
-            lifecycle_status = "ready" if recovered_driver_ok else "not_ready"
-            provisioning_mode = "cold_fallback"
-            sandbox_init_ms = recovered_created_to_ready_ms or 0.0
-            sandbox_reuse_ms = None
-            sandbox_init_measurement = (
-                "Kubernetes sandbox pod create-to-ready after warm-pool exhaustion"
-            )
-            prewarm_status = "not_requested"
-            readiness_evidence = "completed_pod_result_copy_without_prewarm"
-        lifecycle = {
-            "schema": "agentic.trace-replay.sandbox-lifecycle.v1",
-            "status": lifecycle_status,
-            "prewarm_requested": prewarm_requested,
-            "prewarm_status": prewarm_status,
-            "prewarm_start_unix": recovered_warmup_start or None,
-            "prewarm_end_unix": recovered_warmup_end or None,
-            "prewarm_request_ms": round(recovered_warmup_ms, 3)
-            if recovered_warmup_ms > 0
-            else None,
-            "sandbox_init_ms": sandbox_init_ms,
-            "sandbox_reuse_ms": sandbox_reuse_ms,
-            "sandbox_init_measurement": sandbox_init_measurement,
-            "provisioning_mode": provisioning_mode,
-            "warm_pool_size": warm_pool_size,
-            "warm_pool_slot": warm_pool_slot,
-            "readiness_evidence": readiness_evidence,
-            "workspace": workspace,
-            "target_node": expected_node
-            or (cluster.node if not allow_cross_node else "cross-node-allowed"),
-            "openclaw_node": openclaw_node,
-            "created_unix": ready_records[0]["created_unix"] if ready_records else None,
-            "ready_unix": ready_records[0]["ready_unix"] if ready_records else None,
-            "created_to_ready_ms": recovered_created_to_ready_ms,
-            "pods": sorted(
-                lifecycle_records.values(), key=lambda item: item.get("pod", "")
-            ),
-        }
-        (trace_dir / "data/shell/sandbox_lifecycle.json").write_text(
-            json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8"
-        )
-    if watcher_errors:
-        raise RuntimeError(f"sandbox cgroup watcher failed: {watcher_errors[0]}")
-    if lifecycle.get("status") != "ready":
-        raise RuntimeError(
-            f"sandbox lifecycle did not reach Ready for {session_id}: {lifecycle}"
-        )
     end = time.time()
     (shell / "terminal.log").write_text(
         cluster.run(["-n", cluster.namespace, "logs", pod, "-c", "driver"], check=False)
     )
 
-    # The mock edge recorder is the authoritative source for model TTFB and
-    # response completion boundaries. This is how the established profiler
-    # produced the reference waterfall.
-    def read_mock_edges() -> str:
-        return cluster.run(
-            [
-                "-n",
-                cluster.namespace,
-                "exec",
-                f"deployment/{mock_deployment}",
-                "-c",
-                "mock-llm",
-                "--",
-                "cat",
-                "/edges/mock_edges.jsonl",
-            ],
-            check=False,
-        )
-
-    # The recorder is shared by all traces. Serialize only this small read so
-    # concurrent oc exec streams cannot race while the recorder is appending.
-    if jaeger_io_lock is None:
-        mock_edges = read_mock_edges()
-    else:
-        with jaeger_io_lock:
-            mock_edges = read_mock_edges()
-    traces = shell / "traces"
-    # The worker nodes and the local Mac are not tightly clock-synchronized.
-    # Query a bounded window around the client clock, then _rewrite_filtered_jaeger
-    # keeps only this session's trace. Without this skew allowance, valid spans
-    # can be missed even though Jaeger contains them.
-    start_dt = datetime.fromtimestamp(start - 5, timezone.utc)
-    # Jaeger ingestion is asynchronous in this deployment. Give the collector
-    # a bounded window to make spans visible before treating telemetry as lost.
-    export_summary: dict[str, Any] = {}
-    for export_attempt in range(1, 4):
-        if export_attempt > 1:
-            time.sleep(5)
-
-        def export_current_jaeger() -> dict[str, Any]:
-            current_jaeger = (
-                jaeger_supplier() if jaeger_supplier is not None else jaeger
-            )
-            return export_jaeger(
-                traces,
-                start_dt,
-                datetime.fromtimestamp(end + 30, timezone.utc),
-                jaeger_base=current_jaeger,
-                service="openclaw-gateway-shell",
-            )
-
-        if jaeger_io_lock is None:
-            export_summary = export_current_jaeger()
-        else:
-            # Jaeger export is the only serialized part of collection.  The
-            # trace Jobs, cgroup samplers, backend calls, and local analysis
-            # remain concurrent.  Holding this lock prevents one worker from
-            # restarting the shared port-forward while another worker is
-            # querying it.
-            with jaeger_io_lock:
-                export_summary = export_current_jaeger()
-        if export_summary.get("traces", 0):
-            break
-        LOG.warning(
-            "Jaeger returned no traces yet; retry %d/3 for %s",
-            export_attempt,
-            session_id,
-        )
-    if not export_summary.get("traces", 0):
+    summary = _read_summary(shell)
+    conversational = conversational_trace(trace_dir)
+    facts = collect_facts(
+        trace_dir=trace_dir,
+        summary=summary,
+        records=watcher.snapshot(),
+        agent=agent,
+        workspace=workspace,
+        prewarm_requested=prewarm_requested,
+        warm_pool_slot=warm_pool_slot,
+        warm_pool_size=warm_pool_size,
+        target_node=expected_node
+        or (cluster.node if not allow_cross_node else "cross-node-allowed"),
+        openclaw_node=openclaw_node,
+        conversational=conversational,
+        recovered=completed_before_collection,
+        start=start,
+    )
+    scenario = classify(facts)
+    lifecycle = render(facts, scenario)
+    _write_lifecycle(shell, lifecycle)
+    if watcher.errors:
+        raise RuntimeError(f"sandbox cgroup watcher failed: {watcher.errors[0]}")
+    if lifecycle["status"] != "ready":
         raise RuntimeError(
-            f"Jaeger returned no shell traces for session {session_id} after bounded retries"
+            f"sandbox lifecycle did not reach Ready for {session_id}: {lifecycle}"
         )
-    raw_path = traces / "raw_traces.json"
-    raw = json.loads(raw_path.read_text(encoding="utf-8")) if raw_path.exists() else []
-    if not any(_trace_has_session(trace, session_id) for trace in raw):
+
+    mock_edges = _read_mock_edges(cluster, mock_deployment, session_id, jaeger_io_lock)
+    traces = shell / "traces"
+    _export_traces(
+        traces=traces,
+        start=start,
+        end=end,
+        jaeger=jaeger,
+        jaeger_supplier=jaeger_supplier,
+        jaeger_io_lock=jaeger_io_lock,
+        session_id=session_id,
+        otel_service=otel_service,
+    )
+    raw = load_traces(traces / "raw_traces.json")
+    if not any(has_session(trace, session_id) for trace in raw):
         raise RuntimeError(
             f"Jaeger returned traces but none matched session {session_id}"
         )
     driver_start_us = int(start * 1_000_000)
     driver_end_us = int(end * 1_000_000)
     try:
-        driver_summary = json.loads(
-            (shell / "summary.json").read_text(encoding="utf-8")
-        )
-        driver_start_us = int(
-            float(driver_summary.get("start_unix", start)) * 1_000_000
-        )
-        driver_end_us = int(float(driver_summary.get("end_unix", end)) * 1_000_000)
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        driver_start_us = int(float(summary.get("start_unix", start)) * 1_000_000)
+        driver_end_us = int(float(summary.get("end_unix", end)) * 1_000_000)
+    except (TypeError, ValueError):
         pass
-    matched = _rewrite_filtered_jaeger(
-        trace_dir, session_id, driver_start_us, driver_end_us
+    filtered = rewrite_filtered_jaeger(
+        trace_dir, raw, session_id, driver_start_us, driver_end_us
     )
-    if matched == 0:
+    if not filtered:
         raise RuntimeError(
             f"No Jaeger traces matched session/time window for {session_id}"
         )
-
-    # The sidecar log persists across retries. Keep only records that belong to
-    # the Jaeger traces selected for this exact driver invocation, rather than
-    # accepting all records for the same session in a broad wall-clock window.
-    filtered_raw = (
-        json.loads(raw_path.read_text(encoding="utf-8")) if raw_path.exists() else []
-    )
-    current_trace_ids = {str(trace.get("traceID") or "") for trace in filtered_raw}
-    session_edges: list[str] = []
-    for line in mock_edges.splitlines():
-        try:
-            edge = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if (
-            edge.get("session_id") == session_id
-            and str(edge.get("trace_id") or "") in current_trace_ids
-        ):
-            session_edges.append(line)
+    current_trace_ids = {str(trace.get("traceID") or "") for trace in filtered}
+    session_edges = _session_edges(mock_edges, session_id, current_trace_ids)
     if not session_edges:
         raise RuntimeError(
-            f"No current mock edges matched Jaeger trace IDs for session {session_id}"
+            f"No current mock edges matched Jaeger trace IDs for {session_id}"
         )
     (shell / "mock_edges.jsonl").write_text(
         "\n".join(session_edges) + "\n", encoding="utf-8"
     )
-    lifecycle_path = shell / "sandbox_lifecycle.json"
-    try:
-        lifecycle = json.loads(lifecycle_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        lifecycle = {}
-    if lifecycle.get("provisioning_mode") == "warm_reused" and _conversational_trace(
-        trace_dir
+    if annotate_first_action(
+        lifecycle,
+        scenario,
+        first_openshell_action_ms(filtered),
+        session_id,
     ):
-        # Conversational traces (zero recorded tool calls) never execute an
-        # OpenShell action, so sandbox-acquisition and OpenShell execution
-        # metrics are not applicable. The verified pool-slot readiness
-        # evidence is preserved and the analysis layer excludes these traces
-        # from tool-stage aggregates. The no-prewarm warm-reuse mode keeps
-        # the unchanged validator from demanding a request-to-first-action
-        # duration that cannot exist for a conversational trace.
-        lifecycle["provisioning_mode"] = "warm_reused_without_prewarm"
-        lifecycle["sandbox_request_to_first_action_ms"] = None
-        lifecycle["sandbox_request_to_first_action_measurement"] = (
-            "not_applicable: conversational trace performed no OpenShell tool execution"
-        )
-        lifecycle["sandbox_reuse_ms"] = None
-        lifecycle["sandbox_reuse_measurement"] = (
-            "not_applicable: no OpenShell tool execution"
-        )
-        lifecycle["openshell_execution"] = "not_applicable"
-        lifecycle["conversational_trace"] = True
-        lifecycle_path.write_text(
-            json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8"
-        )
-    elif lifecycle.get("provisioning_mode") == "warm_reused":
-        first_action_ms = _first_openshell_action_ms(trace_dir)
-        if first_action_ms is None or first_action_ms <= 0:
-            raise RuntimeError(
-                f"warm pool was ready but no first OpenShell action span was captured for {session_id}"
-            )
-        lifecycle["sandbox_request_to_first_action_ms"] = first_action_ms
-        lifecycle["sandbox_request_to_first_action_measurement"] = (
-            "first measured openclaw.exec span: OpenClaw request to a ready OpenShell sandbox through completion of the first real agent action"
-        )
-        lifecycle["sandbox_reuse_ms"] = None
-        lifecycle["sandbox_reuse_measurement"] = (
-            "gateway telemetry measures request-to-first-action, not lookup alone"
-        )
-        lifecycle_path.write_text(
-            json.dumps(lifecycle, indent=2) + "\n", encoding="utf-8"
-        )
+        _write_lifecycle(shell, lifecycle)
+
     try:
         collect_prometheus(
             shell / "prometheus",
@@ -1892,9 +1382,9 @@ def collect_trace(
             openclaw_pod=openclaw_pod,
         )
     except Exception as exc:
-        # Prometheus is optional telemetry.  Never turn a collector outage into
-        # a failed trace; keep the manifest so downstream analysis and the
-        # output gate can report the gap explicitly.
+        # Prometheus is optional telemetry. Never turn a collector outage into
+        # a failed trace; keep the manifest so downstream analysis can report
+        # the gap explicitly.
         reason = f"Prometheus collection failed; continuing without metrics: {exc}"
         log_phase(f"telemetry: {reason}")
         write_prometheus_report(
@@ -1948,11 +1438,7 @@ def collect_trace(
         "target_node": cluster.node if not allow_cross_node else "cross-node-allowed",
         "openclaw_node": openclaw_node,
         "sandbox_nodes": sorted(
-            {
-                str(record.get("node"))
-                for record in lifecycle_records.values()
-                if record.get("node")
-            }
+            {str(record.get("node")) for record in facts.pods if record.get("node")}
         ),
     }
     (trace_dir / "trace.json").write_text(json.dumps(metadata, indent=2))
