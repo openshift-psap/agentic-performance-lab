@@ -1,0 +1,28 @@
+  {{name}}:
+    name: {{name}}
+    endpoints:
+      - host: {{host}}
+        port: {{port}}
+        protocol: rest
+        enforcement: enforce
+        access: read-write{{tls_line}}
+    binaries:
+      - path: /sandbox/.venv/bin/python3
+      - path: /sandbox/.venv/bin/python3.*
+      - path: /sandbox/.uv/python/*/bin/python3
+      - path: /sandbox/.uv/python/*/bin/python3.*
+      - path: /usr/sbin/python3
+      - path: /usr/sbin/python3.*
+      - path: /usr/bin/python3
+      - path: /usr/bin/python3.*
+      - path: /usr/bin/python3.13
+      - path: /usr/local/bin/python3
+      - path: /usr/local/bin/python3.*
+      - path: /opt/conda/bin/python3
+      - path: /opt/conda/bin/python3.*
+      - path: /opt/conda/envs/testbed/bin/python3
+      - path: /opt/conda/envs/testbed/bin/python3.*
+      - path: /opt/miniconda3/bin/python3
+      - path: /opt/miniconda3/bin/python3.*
+      - path: /opt/miniconda3/envs/testbed/bin/python3
+      - path: /opt/miniconda3/envs/testbed/bin/python3.*

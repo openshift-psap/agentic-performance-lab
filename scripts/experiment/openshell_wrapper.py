@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .config import EXPERIMENT_OPENCLAW_IMAGE, OPENSHELL_GATEWAY_NAME
+from .templating import render
 
 
 def install_pinned_openshell_wrapper(
@@ -87,74 +88,30 @@ def install_pinned_openshell_wrapper(
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         tls_line = "\n        tls: terminate" if parsed.scheme == "https" else ""
         policy_name = f"trace-replay_internal_api_{index}"
+        # SWE task images vary by Python minor version and installation
+        # prefix. Keep backend access scoped to Python 3 interpreters and
+        # the single backend endpoint declared above.
+        # The OpenShell sandbox image resolves `python3` through a
+        # uv-managed venv (/sandbox/.venv/bin/python3 ->
+        # /sandbox/.uv/python/cpython-*/bin/python3.*). The supervisor
+        # matches the resolved executable path, so without these entries
+        # the in-sandbox call is refused with
+        # `transparent_tcp_policy_denied` even when the Kubernetes
+        # NetworkPolicy allows the destination.
         network_policies.append(
-            f"  {policy_name}:\n"
-            f"    name: {policy_name}\n"
-            "    endpoints:\n"
-            f"      - host: {parsed.hostname}\n"
-            f"        port: {port}\n"
-            "        protocol: rest\n"
-            "        enforcement: enforce\n"
-            "        access: read-write"
-            f"{tls_line}\n"
-            "    binaries:\n"
-            # SWE task images vary by Python minor version and installation
-            # prefix. Keep backend access scoped to Python 3 interpreters and
-            # the single backend endpoint declared above.
-            # The OpenShell sandbox image resolves `python3` through a
-            # uv-managed venv (/sandbox/.venv/bin/python3 ->
-            # /sandbox/.uv/python/cpython-*/bin/python3.*). The supervisor
-            # matches the resolved executable path, so without these entries
-            # the in-sandbox call is refused with
-            # `transparent_tcp_policy_denied` even when the Kubernetes
-            # NetworkPolicy allows the destination.
-            "      - path: /sandbox/.venv/bin/python3\n"
-            "      - path: /sandbox/.venv/bin/python3.*\n"
-            "      - path: /sandbox/.uv/python/*/bin/python3\n"
-            "      - path: /sandbox/.uv/python/*/bin/python3.*\n"
-            "      - path: /usr/sbin/python3\n"
-            "      - path: /usr/sbin/python3.*\n"
-            "      - path: /usr/bin/python3\n"
-            "      - path: /usr/bin/python3.*\n"
-            "      - path: /usr/bin/python3.13\n"
-            "      - path: /usr/local/bin/python3\n"
-            "      - path: /usr/local/bin/python3.*\n"
-            "      - path: /opt/conda/bin/python3\n"
-            "      - path: /opt/conda/bin/python3.*\n"
-            "      - path: /opt/conda/envs/testbed/bin/python3\n"
-            "      - path: /opt/conda/envs/testbed/bin/python3.*\n"
-            "      - path: /opt/miniconda3/bin/python3\n"
-            "      - path: /opt/miniconda3/bin/python3.*\n"
-            "      - path: /opt/miniconda3/envs/testbed/bin/python3\n"
-            "      - path: /opt/miniconda3/envs/testbed/bin/python3.*\n"
+            render(
+                "openshell_network_policy.yaml",
+                name=policy_name,
+                host=parsed.hostname,
+                port=port,
+                tls_line=tls_line,
+            )
         )
     policy_yaml = ""
     if network_policies:
-        policy_yaml = (
-            "version: 1\n"
-            "filesystem_policy:\n"
-            "  include_workdir: true\n"
-            "  read_only:\n"
-            "    - /usr\n"
-            "    - /lib\n"
-            "    - /etc\n"
-            "    - /app\n"
-            "    - /opt/miniconda3\n"
-            "    - /opt/miniconda\n"
-            "    - /opt/conda\n"
-            "    - /opt/venv\n"
-            "    - /venv\n"
-            "    - /var/log\n"
-            "    - /proc\n"
-            "    - /dev/urandom\n"
-            "  read_write:\n"
-            "    - /tmp\n"
-            "    - /dev/null\n"
-            "    - /sandbox/.openshell/workspace\n"
-            "    - /sandbox/openclaw\n"
-            "landlock:\n"
-            "  compatibility: best_effort\n"
-            "network_policies:\n" + "".join(network_policies)
+        policy_yaml = render(
+            "openshell_policy.yaml",
+            network_policies="".join(network_policies),
         )
     policy_literal = json.dumps(policy_yaml)
     # The init container keeps the wrapper in its command script. Include the
@@ -202,120 +159,19 @@ def install_pinned_openshell_wrapper(
             f"  fs.writeFileSync('/tmp/trace-replay-appworld-policy.yaml', {policy_literal});\n"
             "  injected.push('--policy', '/tmp/trace-replay-appworld-policy.yaml');\n"
         )
-    wrapper = "".join(
-        [
-            f"\n              {marker}\n",
-            "              cat > /opt/openshell/bin/openshell-pinned <<'TRACE_REPLAY_OPEN_SHELL_WRAPPER'\n",
-            "#!/usr/bin/env node\n",
-            "const { spawnSync } = require('child_process');\n",
-            "const fs = require('fs');\n",
-            "const args = process.argv.slice(2);\n",
-            "const sandboxIndex = args.indexOf('sandbox');\n",
-            "const workspace = process.env.OPENSHELL_FLEET_WORKSPACE || process.env.OPENSHELL_WORKSPACE || 'aharush-default';\n",
-            "const safeWorkspace = workspace.replace(/[^A-Za-z0-9-]/g, '-');\n",
-            "const sandboxName = safeWorkspace.startsWith('aharush-') ? safeWorkspace.slice(0, 19) : ('aharush-' + safeWorkspace).slice(0, 19);\n",
-            # OpenClaw's upstream backend calls `get` before `create`, then uses
-            # the same runtime name for `ssh-config`. Keep these names aligned
-            # with the experiment's Kubernetes-safe shortened create name.
-            "if (sandboxIndex >= 0 && ['get', 'ssh-config'].includes(args[sandboxIndex + 1]) && args[sandboxIndex + 2]) {\n",
-            "  args[sandboxIndex + 2] = sandboxName;\n",
-            "}\n",
-            # The OpenClaw plugin may already add a driver-config-json argument
-            # (for example, its own node selector).  That argument must not mask
-            # the experiment's storage wiring: on this cluster the default
-            # per-sandbox PVC has no provisioner, while the approved node-local
-            # workspace PVC is supplied by this wrapper.  Replace any existing
-            # driver config for the create call, preserving the experiment-owned
-            # node/PVC/policy configuration deterministically.
-            "if (sandboxIndex >= 0 && args[sandboxIndex + 1] === 'create') {\n",
-            f"  const sandboxImage = {json.dumps(sandbox_image)};\n",
-            f"  const sandboxCpu = {json.dumps(sandbox_cpu_limit)};\n",
-            f"  const injected = ['--driver-config-json', {json.dumps(driver_config_json)}];\n",
-            "  for (let i = args.length - 1; i >= 0; i--) {\n",
-            "    if (args[i] === '--driver-config-json') { args.splice(i, 2); continue; }\n",
-            "    if (args[i].startsWith('--driver-config-json=')) { args.splice(i, 1); }\n",
-            "    if (args[i] === '--policy') { args.splice(i, 2); continue; }\n",
-            "    if (args[i].startsWith('--policy=')) { args.splice(i, 1); }\n",
-            "    if (args[i] === '--name') { args.splice(i, 2); continue; }\n",
-            "    if (args[i].startsWith('--name=')) { args.splice(i, 1); }\n",
-            "    if (args[i] === '--cpu') { args.splice(i, 2); continue; }\n",
-            "    if (args[i].startsWith('--cpu=')) { args.splice(i, 1); }\n",
-            "  }\n",
-            "  injected.unshift('--name', sandboxName);\n",
-            "  if (sandboxImage) {\n",
-            "    const fromIndex = args.indexOf('--from');\n",
-            "    const fromEqualsIndex = args.findIndex((arg) => arg.startsWith('--from='));\n",
-            "    if (fromIndex >= 0 && fromIndex + 1 < args.length) args[fromIndex + 1] = sandboxImage;\n",
-            "    else if (fromEqualsIndex >= 0) args[fromEqualsIndex] = '--from=' + sandboxImage;\n",
-            "    else injected.unshift('--from', sandboxImage);\n",
-            "  }\n",
-            "  if (sandboxCpu) injected.push('--cpu', sandboxCpu);\n",
-            policy_injection,
-            "  args.splice(sandboxIndex + 2, 0, ...injected);\n",
-            "}\n",
-            # OpenClaw seeds its remote workspace through `sandbox upload` using
-            # the plugin's full runtime name. Match it to the shortened run name.
-            "if (sandboxIndex >= 0 && args[sandboxIndex + 1] === 'upload' && args[sandboxIndex + 3]) {\n",
-            "  args[sandboxIndex + 3] = sandboxName;\n",
-            "  // CLI 0.0.116 treats the remote argument as an exact destination path,\n",
-            "  // so uploading a single file replaces an existing directory with that\n",
-            "  // file.  The plugin uploads each workspace entry separately and expects\n",
-            "  // copy-into-directory semantics; normalize file sources to\n",
-            "  // <dest>/<basename> so workspace seeding cannot clobber the seed roots.\n",
-            "  const uploadRemote = args[args.length - 1];\n",
-            "  const uploadLocal = args[args.length - 2];\n",
-            "  if (uploadRemote && uploadLocal && !uploadRemote.startsWith('-')) {\n",
-            "    let uploadIsFile = false;\n",
-            "    try { uploadIsFile = fs.lstatSync(uploadLocal).isFile(); } catch (err) { uploadIsFile = false; }\n",
-            "    const uploadBase = uploadLocal.replace(/\\/+$/, '').split('/').pop();\n",
-            "    const uploadRemoteBase = uploadRemote.replace(/\\/+$/, '').split('/').pop();\n",
-            "    if (uploadIsFile && uploadBase && uploadBase !== uploadRemoteBase) {\n",
-            "      args[args.length - 1] = uploadRemote.replace(/\\/+$/, '') + '/' + uploadBase;\n",
-            "    }\n",
-            "  }\n",
-            "}\n",
-            "if (sandboxIndex >= 0 && args[sandboxIndex + 1] === 'exec') {\n",
-            "  for (let i = args.length - 1; i >= 0; i--) {\n",
-            "    if (args[i] === '--name' && i + 1 < args.length) { args[i + 1] = sandboxName; continue; }\n",
-            "    if (args[i].startsWith('--name=')) { args[i] = '--name=' + sandboxName; continue; }\n",
-            "    if (args[i] === '--policy') { args.splice(i, 2); continue; }\n",
-            "    if (args[i].startsWith('--policy=')) { args.splice(i, 1); }\n",
-            "  }\n",
-            "}\n",
-            "if (sandboxIndex >= 0 && args[sandboxIndex + 1] === 'create') {\n",
-            "  let separator = args.indexOf('--', sandboxIndex + 2);\n",
-            "  if (separator >= 0 && args[separator + 1] === 'true') {\n",
-            "    args.splice(separator + 1, 1, 'sh', '-c', 'exec sleep 2147483647');\n",
-            "    separator = args.indexOf('--', sandboxIndex + 2);\n",
-            "  }\n",
-            "  if (!args.includes('--detach')) {\n",
-            "    if (separator >= 0) args.splice(separator, 0, '--detach');\n",
-            "    else args.push('--detach');\n",
-            "  }\n",
-            "}\n",
-            "const result = spawnSync('/opt/openshell/bin/openshell', args, { stdio: 'inherit' });\n",
-            "process.exit(result.status ?? 1);\n",
-            "TRACE_REPLAY_OPEN_SHELL_WRAPPER\n",
-            "              chmod 755 /opt/openshell/bin/openshell-pinned\n",
-        ]
+    wrapper = render(
+        "openshell_wrapper.js",
+        marker=marker,
+        sandbox_image=json.dumps(sandbox_image),
+        sandbox_cpu=json.dumps(sandbox_cpu_limit),
+        driver_config=json.dumps(driver_config_json),
+        policy_injection=policy_injection,
     )
     # Install the real SSH client into the existing per-pod OpenShell CLI
     # volume. The base OpenClaw image is Debian 12 and already contains the
     # client's shared-library dependencies. Pin and verify the Debian package
     # so this run does not rely on a mutable image push or an unpinned package.
-    ssh_install_script = """set -eu
-tmp=/tmp/aharush-openssh-client
-mkdir -p "$tmp/lists/partial" "$tmp/cache/archives/partial" "$tmp/pkg" "$tmp/root"
-timeout 120s apt-get -o Dir::State::lists="$tmp/lists" -o Dir::Cache="$tmp/cache" -o APT::Get::List-Cleanup=0 update
-(cd "$tmp/pkg" && timeout 60s apt-get -o Dir::State::lists="$tmp/lists" -o Dir::Cache="$tmp/cache" download 'openssh-client=1:9.2p1-2+deb12u10')
-pkg=$(find "$tmp/pkg" -maxdepth 1 -type f -name 'openssh-client_*.deb' -print -quit)
-test -n "$pkg"
-printf '%s  %s\\n' '42c250b8b9110382488c53c066a960bc564ddac2cb9e449f47b6cdbb5fc1cb60' "$pkg" | sha256sum -c -
-dpkg-deb -x "$pkg" "$tmp/root"
-cp "$tmp/root/usr/bin/ssh" /opt/openshell/bin/ssh
-chmod 755 /opt/openshell/bin/ssh
-/opt/openshell/bin/ssh -V
-"""
+    ssh_install_script = render("openshell_ssh_install.sh")
     if swe_command_map:
         adapter_path = Path(__file__).with_name("swe_ssh_adapter.cjs")
         adapter_source = adapter_path.read_text(encoding="utf-8")
@@ -323,12 +179,8 @@ chmod 755 /opt/openshell/bin/ssh
             json.dumps(swe_command_map, sort_keys=True).encode()
         ).decode()
         adapter_source = adapter_source.replace("__SWE_MAP_BASE64__", encoded_map)
-        ssh_install_script += (
-            "mv /opt/openshell/bin/ssh /opt/openshell/bin/ssh-real\n"
-            "cat > /opt/openshell/bin/ssh <<'TRACE_REPLAY_SWE_SSH_ADAPTER'\n"
-            + adapter_source
-            + "\nTRACE_REPLAY_SWE_SSH_ADAPTER\n"
-            "chmod 755 /opt/openshell/bin/ssh\n"
+        ssh_install_script += render(
+            "openshell_swe_ssh_adapter.sh", adapter=adapter_source
         )
     init_containers = deployment["spec"]["template"]["spec"].setdefault(
         "initContainers", []
