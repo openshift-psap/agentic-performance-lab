@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
-from experiment.metrics import _decode_json_log_events
+from experiment.metrics import _collect_backend_events, _decode_json_log_events
 
 EVENT_NAME = "browsecompplus_tool"
 
@@ -59,3 +60,39 @@ def test_ignores_other_events_and_sessions() -> None:
         ]
     )
     assert _decode_json_log_events(text, "s1", EVENT_NAME) == [_event(turn=2)]
+
+
+def _cluster(logs: str, endpoint: str) -> Any:
+    class _Cluster:
+        def run(self, args: list[str], check: bool = True) -> str:
+            return endpoint if "exec" in args else logs
+
+    return _Cluster()
+
+
+def test_merges_endpoint_events_into_a_partial_log_read() -> None:
+    """A log read taken mid-flush must not truncate this trace's events."""
+    visible = _event(turn=0, call=0, trace_id="t1")
+    only_in_endpoint = _event(turn=0, call=1, trace_id="t1")
+    backend = SimpleNamespace(
+        namespace="ns", name="backend", event_name=EVENT_NAME, port=9000
+    )
+    events = _collect_backend_events(
+        _cluster(_line(visible), json.dumps({"events": [visible, only_in_endpoint]})),
+        backend,
+        "s1",
+        100.0,
+        {"t1"},
+    )
+    assert sorted(event["call"] for event in events) == [0, 1]
+
+
+def test_keeps_log_events_when_the_endpoint_is_unavailable() -> None:
+    visible = _event(turn=0, call=0, trace_id="t1")
+    backend = SimpleNamespace(
+        namespace="ns", name="backend", event_name=EVENT_NAME, port=9000
+    )
+    events = _collect_backend_events(
+        _cluster(_line(visible), "exec failed"), backend, "s1", 100.0, {"t1"}
+    )
+    assert events == [visible]

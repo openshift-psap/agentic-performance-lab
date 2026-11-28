@@ -428,9 +428,9 @@ def _collect_backend_events(
 
     Newer workload pods emit canonical events to stdout, while the existing
     backend keeps the same events in its read-only ``/events``
-    endpoint and suppresses request logs.  Prefer the bounded log window and
-    fall back to that endpoint through ``oc exec`` when the log stream is
-    empty; this changes no backend or cluster state.
+    endpoint and suppresses request logs.  Read the bounded log window and
+    merge that endpoint, so a partially flushed log cannot drop events for
+    this session; this changes no backend or cluster state.
     """
     if not trace_ids:
         raise ValueError(
@@ -473,7 +473,8 @@ def _collect_backend_events(
     # Concurrent experiment controllers read the same shared backend log
     # stream.  A transient API/stream failure would otherwise look like "this
     # session emitted no events" and fail output validation, so retry an empty
-    # read before falling back to the read-only /events endpoint.
+    # read before consulting the read-only /events endpoint.
+    log_events: list[dict[str, Any]] = []
     for attempt in range(3):
         logs = cluster.run(
             [
@@ -487,18 +488,33 @@ def _collect_backend_events(
             ],
             check=False,
         )
-        events = current_events(
+        log_events = current_events(
             _decode_json_log_events(logs, session_id, backend.event_name)
         )
-        if events:
-            return events
+        if log_events:
+            break
         if logs.strip() or attempt == 2:
             break
         time.sleep(2.0)
 
-    # The domain backend exposes /events on its loopback listener.  Read it
-    # from the existing deployment so the controller does not need a new
-    # Service, port-forward, or pod mutation.
+    # A log stream can be read mid-flush: earlier events of this trace are
+    # visible while the tail is not. Merge the endpoint so a partial read
+    # cannot truncate the result.
+    endpoint_events = _backend_events_from_endpoint(cluster, backend, session_id)
+    if not endpoint_events:
+        return log_events
+    return current_events(log_events + endpoint_events)
+
+
+def _backend_events_from_endpoint(
+    cluster: Cluster, backend: Any, session_id: str
+) -> list[dict[str, Any]]:
+    """Read this session's events from the backend's loopback ``/events`` URL.
+
+    The domain backend exposes ``/events`` on its loopback listener.  Read it
+    from the existing deployment so the controller does not need a new
+    Service, port-forward, or pod mutation.
+    """
     port = int(getattr(backend, "port", 0) or 0)
     if not port:
         return []
@@ -531,15 +547,13 @@ def _collect_backend_events(
             continue
     if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
         return []
-    return current_events(
-        [
-            event
-            for event in payload["events"]
-            if isinstance(event, dict)
-            and event.get("event") == backend.event_name
-            and str(event.get("session_id") or "") == session_id
-        ]
-    )
+    return [
+        event
+        for event in payload["events"]
+        if isinstance(event, dict)
+        and event.get("event") == backend.event_name
+        and str(event.get("session_id") or "") == session_id
+    ]
 
 
 class JaegerPortForward:
