@@ -25,7 +25,7 @@ def test_node_assignment_balances_each_workload_without_changing_safe_slots():
         assert abs(counts["node-a"] - counts["node-b"]) <= 1
 
 from run_experiment import (
-    _install_pinned_openshell_wrapper,
+    install_pinned_openshell_wrapper,
     _swe_sandbox_command,
     _workload_command,
     _preflight_kueue_admission,
@@ -304,7 +304,7 @@ def test_sandbox_wrapper_injects_cpu_limit_at_create_time():
             }
         }
     }
-    changed = _install_pinned_openshell_wrapper(
+    changed = install_pinned_openshell_wrapper(
         deployment,
         "diadochos-hqxzk-gpu-h100-lljhv",
         "aharush-test",

@@ -19,7 +19,7 @@ for path in (str(SCRIPTS.parent / "src"), str(SCRIPTS)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-from experiment.agent_manager import _install_pinned_openshell_wrapper
+from experiment.openshell_wrapper import install_pinned_openshell_wrapper
 from experiment.config import (
     CGROUP_SAMPLE_COLUMNS,
     ConfigError,
@@ -57,7 +57,7 @@ __all__ = [
     "CGROUP_SAMPLE_COLUMNS",
     "_balance_workloads_across_nodes",
     "_collect_backend_events",
-    "_install_pinned_openshell_wrapper",
+    "install_pinned_openshell_wrapper",
     "_merge_sandbox_cgroup_samples",
     "_preflight_kueue_admission",
     "_swe_command_map",
