@@ -17,6 +17,7 @@ from trace_replay_sim.backend_registry import (
     BackendConfigurationError,
     load_backends,
     parse_workload_plan,
+    resolve_backends as address_backends,
     validate_backends,
 )
 from trace_replay_sim.mock_plan import MockPlan, mock_topology
@@ -239,7 +240,7 @@ def _select_workloads(args: argparse.Namespace) -> Workloads:
                 args.workload_plan, args.agents, args.traces_per_workload
             )
         )
-        backends = resolve_backends(
+        backends = address_backends(
             load_backends(args.backend_manifest),
             prefix=RESOURCE_PREFIX,
             namespace=args.system_namespace,
