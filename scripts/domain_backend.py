@@ -33,6 +33,66 @@ EVENT_NAMES = {
     "customer_support_ops": "tau2_tool",
 }
 
+# Published on /health so a deployment can prove which fields it emits.  The
+# collector admits an event only through the trace id or the run key plus a
+# timestamp, and refuses to write an empty table when neither is present; a
+# backend built before this declaration fails the preflight instead of
+# silently producing a header-only dataset.
+EVENT_SCHEMA = "trace-replay.backend-events.v1"
+EVENT_TEMPLATE: dict[str, Any] = {
+    "event": "",
+    "timestamp_unix_ns": 0,
+    "trace_id": "",
+    "run_key": "",
+    "backend": "",
+    "session_id": "",
+    "workload": "",
+    "benchmark": "",
+    "turn": 0,
+    "call": 0,
+    "tool": "",
+    "arguments_sha256": "",
+    "elapsed_ms": 0.0,
+    "result_bytes": 0,
+    "state_version": 0,
+    "execution_mode": "backend",
+}
+# Fields added only for some calls.  They are declared so a consumer can tell
+# an optional measurement from an unexpected one.
+EVENT_OPTIONAL_FIELDS = (
+    "retrieval_mode",
+    "response_size_policy",
+    "recorded_result_bytes",
+    "retrieved_docids",
+    "response_truncated_to_trace_budget",
+    "sandbox_repo_root",
+    "sandbox_base_commit",
+    "sandbox_returncode",
+    "sandbox_dependency_failure",
+    "sandbox_output_prefix",
+    "command_started_epoch_ns",
+    "command_ended_epoch_ns",
+    "command_wall_ns",
+    "command_user_cpu_us",
+    "command_system_cpu_us",
+    "command_voluntary_context_switches",
+    "command_involuntary_context_switches",
+    "command_minor_faults",
+    "command_major_faults",
+    "command_effective_cpu_ids",
+    "command_requested_cpu_ids",
+    "command_cgroup_quota_requested",
+    "command_cgroup_quota_applied",
+    "command_cgroup_quota_original",
+    "command_cgroup_usage_usec",
+    "command_cgroup_user_usec",
+    "command_cgroup_system_usec",
+    "command_cgroup_nr_throttled",
+    "command_cgroup_throttled_usec",
+    "command_cgroup_pressure_some_usec",
+    "command_cgroup_pressure_full_usec",
+)
+
 
 def _canonical(value: Any, key: str | None = None) -> Any:
     if key and key.lower() in VOLATILE_KEYS:
@@ -379,6 +439,7 @@ class DomainBackend:
                 state, tool, arguments, request.get("recorded_result_bytes")
             )
         event = {
+            **EVENT_TEMPLATE,
             "event": EVENT_NAMES[self.workload],
             "timestamp_unix_ns": time.time_ns(),
             "trace_id": str(request.get("trace_id") or ""),
@@ -521,6 +582,9 @@ def serve(
                     "research_mode": backend.research_mode,
                     "browsecomp_index_loaded": backend.browsecomp is not None,
                     "events": len(backend.events),
+                    "event_schema": EVENT_SCHEMA,
+                    "event_fields": sorted(EVENT_TEMPLATE),
+                    "event_optional_fields": list(EVENT_OPTIONAL_FIELDS),
                 })
             elif self.path == "/events":
                 self.send_json(200, {"events": backend.events})

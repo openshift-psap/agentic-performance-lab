@@ -19,6 +19,28 @@ _SAFE_TOOL_COMPONENT = re.compile(r"^[a-z][a-z0-9_]*$")
 MAX_REQUEST_BYTES = 1_048_576
 _VOLATILE_KEYS = {"access_token", "api_key", "authorization", "password", "refresh_token", "token"}
 
+# Published on /health.  A tool call is admissible only when the event carries
+# the driver's trace id (or its run key plus a timestamp inside the collection
+# window); a deployment that predates this declaration must fail the preflight
+# rather than let a trace end with an empty event table.
+EVENT_SCHEMA = "trace-replay.backend-events.v1"
+EVENT_TEMPLATE = {
+    "event": "appworld_tool",
+    "timestamp_unix_ns": 0,
+    "trace_id": "",
+    "run_key": "",
+    "session_id": "",
+    "task_id": "",
+    "tool": "",
+    "turn": 0,
+    "call": 0,
+    "arguments_sha256": "",
+    "elapsed_ms": 0.0,
+    "queue_wait_ms": 0.0,
+    "result_bytes": 0,
+}
+EVENT_OPTIONAL_FIELDS: tuple[str, ...] = ()
+
 
 def _canonical_arguments(value, key=None):
     if key and str(key).lower() in _VOLATILE_KEYS:
@@ -153,7 +175,7 @@ class AppWorldAdapter:
                         break
             elapsed_ms = (self._clock_ns() - started_ns) / 1e6
         event = {
-            "event": "appworld_tool",
+            **EVENT_TEMPLATE,
             "timestamp_unix_ns": time.time_ns(),
             "session_id": session_id,
             "run_key": run_key,
@@ -199,7 +221,13 @@ def main() -> int:
             if self.path != "/health":
                 self.send_error(404)
                 return
-            body = json.dumps({"ok": True, "service": "appworld"}).encode()
+            body = json.dumps({
+                "ok": True,
+                "service": "appworld",
+                "event_schema": EVENT_SCHEMA,
+                "event_fields": sorted(EVENT_TEMPLATE),
+                "event_optional_fields": list(EVENT_OPTIONAL_FIELDS),
+            }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
