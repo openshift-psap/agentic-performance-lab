@@ -303,15 +303,14 @@ def stage_swe_repositories(
     staging_node: str | None = None,
     checkpoint_dir: Path | None = None,
     scripts_by_agent: dict[int, Path] | None = None,
-    task_image_runtime: bool = False,
 ) -> None:
     """Copy real SWE task snapshots into the agent's shared workspace.
 
     The exact trajectory base commit is fetched and staged separately from
-    the image. In task-image mode, compiled extensions and generated version
-    modules from the image are copied where the package directories exist;
-    the runtime preflight then verifies that Python resolves the pinned
-    checkout. This is replay setup, not timed tool work.
+    the image.  Compiled extensions and generated version modules from the
+    task image are copied where the package directories exist; the runtime
+    preflight then verifies that Python resolves the pinned checkout.  This is
+    replay setup, not timed tool work.
     """
     if not tasks_by_agent:
         return
@@ -334,7 +333,6 @@ def stage_swe_repositories(
         if (
             checkpoint
             and not scripts_by_agent
-            and not task_image_runtime
             and _staged_repository_is_valid(
                 cluster,
                 openshell_ns,
@@ -356,8 +354,6 @@ def stage_swe_repositories(
             "[shutil.copy2(path,os.path.join(dst,os.path.relpath(path,src))) for path in files "
             "if os.path.isdir(os.path.dirname(os.path.join(dst,os.path.relpath(path,src)))) "
             'and (path.endswith(".so") or not os.path.exists(os.path.join(dst,os.path.relpath(path,src))))]\'; '
-            if task_image_runtime
-            else ""
         )
         command = (
             "set -eux; "
@@ -596,40 +592,38 @@ def stage_swe_repositories(
                 raise RuntimeError(
                     f"SWE sandbox repository mismatch for agent {agent_index + 1}: expected {commit}, observed {observed or '<empty>'}"
                 )
-            runtime: dict[str, Any] | None = None
-            if task_image_runtime:
-                runtime_code = _swe_task_runtime_preflight_code(task)
-                runtime_result = cluster.run(
-                    [
-                        "-n",
-                        openshell_ns,
-                        "exec",
-                        sandbox_pod,
-                        "-c",
-                        sandbox_container,
-                        "--",
-                        "python3",
-                        "-c",
-                        runtime_code,
-                    ],
-                ).strip()
-                try:
-                    runtime = json.loads(runtime_result)
-                except json.JSONDecodeError as exc:
-                    raise RuntimeError(
-                        f"SWE task-image runtime preflight failed for agent {agent_index + 1}: {runtime_result[-2000:]}"
-                    ) from exc
-                if (
-                    runtime.get("base_commit") != commit
-                    or runtime.get("image") != image
-                ):
-                    raise RuntimeError(
-                        f"SWE task-image runtime identity mismatch for agent {agent_index + 1}"
-                    )
-                log_phase(
-                    f"SWE agent {agent_index + 1}: task Python {runtime['python_version']} "
-                    f"resolves {runtime['module']} from pinned checkout"
+            runtime_code = _swe_task_runtime_preflight_code(task)
+            runtime_result = cluster.run(
+                [
+                    "-n",
+                    openshell_ns,
+                    "exec",
+                    sandbox_pod,
+                    "-c",
+                    sandbox_container,
+                    "--",
+                    "python3",
+                    "-c",
+                    runtime_code,
+                ],
+            ).strip()
+            try:
+                runtime = json.loads(runtime_result)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(
+                    f"SWE task-image runtime preflight failed for agent {agent_index + 1}: {runtime_result[-2000:]}"
+                ) from exc
+            if (
+                runtime.get("base_commit") != commit
+                or runtime.get("image") != image
+            ):
+                raise RuntimeError(
+                    f"SWE task-image runtime identity mismatch for agent {agent_index + 1}"
                 )
+            log_phase(
+                f"SWE agent {agent_index + 1}: task Python {runtime['python_version']} "
+                f"resolves {runtime['module']} from pinned checkout"
+            )
             script_dir = (scripts_by_agent or {}).get(agent_index)
             if script_dir is not None:
                 scripts = sorted(

@@ -67,15 +67,11 @@ def test_generated_swe_command_carries_pinned_task_identity():
     assert payload["swe_task"]["repo"] == task.repo
     assert payload["run_key"] == ""
     compile(command[2], "<generated-swe-command>", "exec")
-    task_image_command = _swe_sandbox_command(
-        "s", "software_engineering_qa", "swebench", 0, 0,
-        "mcp__environment__bash", {"command": "python3 -V"}, "http://backend", task,
-        use_task_image_runtime=True,
-    )
-    assert "trace-replay-swe-runtime.json" in task_image_command[2]
-    assert "PYTHONPATH" in task_image_command[2]
-    assert "export PATH=/opt/miniconda3/envs/testbed/bin" not in task_image_command[2]
-    compile(task_image_command[2], "<generated-task-image-command>", "exec")
+    # Every SWE command runs with the task image's interpreter and its staged
+    # compiled extensions; there is no source-only runtime anymore.
+    assert "trace-replay-swe-runtime.json" in command[2]
+    assert "PYTHONPATH" in command[2]
+    assert "export PATH=/opt/miniconda3/envs/testbed/bin" not in command[2]
 
 
 def test_swe_command_carries_run_key_and_collector_accepts_matching_event():

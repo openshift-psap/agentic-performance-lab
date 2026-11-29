@@ -71,13 +71,6 @@ def resume_layout(
     return ResumeLayout(agent_nodes, pending, missing)
 
 
-def active_swe_images(
-    args: argparse.Namespace, experiment: Experiment
-) -> list[str | None] | None:
-    """Task images used as sandbox images, when that mode is enabled."""
-    return experiment.swe_task_images_by_agent if args.swe_sandbox_task_image else None
-
-
 def deploy_run_agents(
     args: argparse.Namespace,
     cluster: Cluster,
@@ -112,7 +105,7 @@ def deploy_run_agents(
         simulated_ttft_ms=args.simulated_ttft,
         simulated_itl_ms=args.simulated_itl,
         sandbox_cpu_limit=experiment.sandbox_cpu_limit,
-        sandbox_images=active_swe_images(args, experiment),
+        sandbox_images=experiment.swe_task_images_by_agent,
         swe_command_maps=experiment.swe_command_maps_by_agent,
     )
 
@@ -190,7 +183,7 @@ def resume_fleet(
     client_secret: str,
 ) -> list[tuple[str, str, str]]:
     """Deploy missing slots and reconcile the existing owned fleet."""
-    images = active_swe_images(args, experiment)
+    images = experiment.swe_task_images_by_agent
     if resume.pending:
         deploy_agents(
             cluster,

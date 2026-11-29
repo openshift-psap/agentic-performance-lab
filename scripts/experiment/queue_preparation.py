@@ -63,7 +63,6 @@ def prepare_queue(args: argparse.Namespace, workloads: Workloads) -> Experiment:
             selected_session_ids=selected_ids,
             tool_cpu_ids=args.tool_cpu_ids,
             tool_cgroup_quota=args.tool_cgroup_quota,
-            swe_task_image_runtime=args.swe_sandbox_task_image,
         )
         queue = build_queue(
             corpus, args.out, workloads.allocation, session_ids=selected_ids

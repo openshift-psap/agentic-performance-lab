@@ -392,7 +392,6 @@ def _stage_swe(
         staging_node=identity.auxiliary_job_node,
         checkpoint_dir=args.out,
         scripts_by_agent=experiment.swe_script_dirs_by_agent,
-        task_image_runtime=args.swe_sandbox_task_image,
     )
     # Repository staging already verified every commit directly on the exact
     # PVC subpath mounted by its OpenShell workspace. The synthetic prewarm

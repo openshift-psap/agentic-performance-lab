@@ -536,11 +536,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=ROOT / "config/swebench-trace-manifest.json",
         help="pinned SWE task metadata mapping traces to repository commits and task images",
     )
-    parser.add_argument(
-        "--swe-sandbox-task-image",
-        action="store_true",
-        help="create each SWE OpenShell sandbox from its task image instead of the generic workload image",
-    )
     parser.add_argument("--namespace", default="trace-replay")
     parser.add_argument("--system-namespace", default="trace-replay")
     parser.add_argument("--openshell-namespace", default="openshell-tracesim")

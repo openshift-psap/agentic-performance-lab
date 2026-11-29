@@ -180,7 +180,6 @@ class TraceDispatcher:
                                 binding_index
                             ]
                         },
-                        task_image_runtime=args.swe_sandbox_task_image,
                     )
                 # Kubernetes Jobs are immutable; include a per-process suffix
                 # so reruns never reuse a completed Job name. The suffix must

@@ -253,7 +253,6 @@ def _swe_sandbox_command(
     task: SweTask,
     tool_cpu_ids: tuple[int, ...] = (),
     tool_cgroup_quota: str = "",
-    use_task_image_runtime: bool = False,
     run_key: str = "",
     locale_override: str = "",
     recorded_temp_paths: tuple[str, ...] = (),
@@ -262,7 +261,9 @@ def _swe_sandbox_command(
 
     The backend remains the audit/state boundary, but the repository command
     itself runs in OpenShell.  This prevents the benchmark service from
-    pretending that a command changed a repository when it did not.
+    pretending that a command changed a repository when it did not.  The
+    command runs with the task image's interpreter and its staged compiled
+    extensions, so imports and the Python version match the recording.
     """
     payload = base64.b64encode(
         json.dumps(
@@ -277,7 +278,6 @@ def _swe_sandbox_command(
                 "swe_task": task.public_dict(),
                 "tool_cpu_ids": list(tool_cpu_ids),
                 "tool_cgroup_quota": tool_cgroup_quota,
-                "use_task_image_runtime": use_task_image_runtime,
                 "run_key": run_key,
                 "locale_override": locale_override,
                 "recorded_temp_paths": list(recorded_temp_paths),
@@ -310,12 +310,11 @@ def _swe_sandbox_command(
         "  except (OSError,ValueError): temp_map={}\n"
         "  for recorded_path,actual_path in sorted(temp_map.items(),key=lambda item:-len(item[0])):\n"
         "   if os.path.isdir(actual_path): command=command.replace(recorded_path,actual_path)\n"
-        "  if p.get('use_task_image_runtime'):\n"
-        "   with open('/tmp/trace-replay-swe-runtime.json',encoding='utf-8') as handle: runtime=json.load(handle)\n"
-        "   if runtime.get('base_commit') != task.get('base_commit') or runtime.get('image') != task.get('image'):\n"
-        "    raise RuntimeError('SWE task-image runtime does not match the selected task')\n"
-        "   python_bin=runtime['python'];repo_src=os.path.join(repo_root,'src');repo_lib=os.path.join(repo_root,'lib')\n"
-        "   runtime_path=runtime['path_prefix'];command='export PATH='+shlex.quote(runtime_path)+':$PATH; export PYTHONPATH='+shlex.quote(':'.join((repo_root,repo_src,repo_lib)))+':$PYTHONPATH; '+command\n"
+        "  with open('/tmp/trace-replay-swe-runtime.json',encoding='utf-8') as handle: runtime=json.load(handle)\n"
+        "  if runtime.get('base_commit') != task.get('base_commit') or runtime.get('image') != task.get('image'):\n"
+        "   raise RuntimeError('SWE task-image runtime does not match the selected task')\n"
+        "  repo_src=os.path.join(repo_root,'src');repo_lib=os.path.join(repo_root,'lib')\n"
+        "  runtime_path=runtime['path_prefix'];command='export PATH='+shlex.quote(runtime_path)+':$PATH; export PYTHONPATH='+shlex.quote(':'.join((repo_root,repo_src,repo_lib)))+':$PYTHONPATH; '+command\n"
         "  if p.get('locale_override') == 'C':\n"
         "   command='export LANG=C LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0; '+command\n"
         "  requested=set(int(cpu) for cpu in p.get('tool_cpu_ids') or [])\n"
@@ -426,7 +425,6 @@ def prepare_workload_corpus(
     selected_session_ids: set[str] | None = None,
     tool_cpu_ids: tuple[int, ...] = (),
     tool_cgroup_quota: str = "",
-    swe_task_image_runtime: bool = False,
 ) -> Path:
     """Map selected trace tools to the resolved backend API boundaries."""
     payload = json.loads(source.read_text(encoding="utf-8"))
@@ -516,7 +514,6 @@ def prepare_workload_corpus(
                         swe_manifest[session_id],
                         tool_cpu_ids,
                         tool_cgroup_quota,
-                        swe_task_image_runtime,
                         swe_run_key,
                         locale_override,
                         tuple(
@@ -586,11 +583,7 @@ def prepare_workload_corpus(
     payload["tool_backend"] = "workload-specific"
     payload["backend_mapping_counts"] = mapped
     payload["backend_fidelity"] = {
-        "software_engineering_qa": (
-            "real OpenShell commands against pinned source checkout in the task image"
-            if swe_task_image_runtime
-            else "real OpenShell commands against pinned source checkout; task-image dependencies are not guaranteed"
-        ),
+        "software_engineering_qa": "real OpenShell commands against the pinned checkout in the task image",
         "personal_assistant": "stateful AppWorld API execution",
         "research_deep_search": (
             "BrowseComp-Plus BM25 retrieval over the configured local index; model continuations remain recorded"
