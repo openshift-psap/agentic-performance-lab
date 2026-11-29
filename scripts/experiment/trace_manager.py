@@ -1421,7 +1421,8 @@ def collect_trace(
             str(trace_dir.parents[1].resolve()).encode("utf-8")
         ).hexdigest()[:32],
         end=end,
-    )
+        report_path=backend_dir / "collection_report.json",
+    ).events
     (backend_dir / "events.jsonl").write_text(
         "\n".join(json.dumps(event, separators=(",", ":")) for event in session_events)
         + ("\n" if session_events else ""),

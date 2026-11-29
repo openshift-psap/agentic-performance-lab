@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 
 from run_experiment import _swe_sandbox_command, _swe_task_runtime_preflight_code, _swe_command_map, _collect_backend_events
+from trace_replay_sim.backend_contract import BackendEventContractError
 from trace_replay_sim.swe_manifest import SweManifestError, load_swe_manifest, validate_swe_sessions
 
 
@@ -98,8 +99,13 @@ def test_swe_command_carries_run_key_and_collector_accepts_matching_event():
             return json.dumps(event)
 
     backend = SimpleNamespace(namespace="aharush-test", name="aharush-backend", event_name="swebench_tool", port=8092)
-    assert _collect_backend_events(ClusterStub(), backend, "session", 1000, {"b" * 32}, run_key=run_key, end=1002) == [event]
-    assert _collect_backend_events(ClusterStub(), backend, "session", 1000, {"b" * 32}, run_key="c" * 32, end=1002) == []
+    admitted = _collect_backend_events(ClusterStub(), backend, "session", 1000, {"b" * 32}, run_key=run_key, end=1002)
+    assert admitted.events == [event]
+    # An event from a different run is not this trace's evidence. Recording
+    # one without admitting it is a contract failure, not an empty result.
+    with pytest.raises(BackendEventContractError) as failure:
+        _collect_backend_events(ClusterStub(), backend, "session", 1000, {"b" * 32}, run_key="c" * 32, end=1002)
+    assert failure.value.report["candidates"] == 1
 
 
 @pytest.mark.parametrize("module_parent", ["", "lib"])

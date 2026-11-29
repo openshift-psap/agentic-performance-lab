@@ -16,6 +16,7 @@ from typing import Any
 
 from .config import BASE_JAEGER, CGROUP_SAMPLE_COLUMNS, ROOT, log_phase
 from .kubernetes import Cluster, _free_local_port, _wait_for_jaeger
+from trace_replay_sim.backend_contract import Admission, BackendEventContractError, admit
 
 
 def _start_cgroup_sampler(
@@ -388,32 +389,6 @@ def _decode_json_log_events(
     return events
 
 
-def _collect_appworld_events(
-    cluster: Cluster,
-    system_ns: str,
-    appworld_pod: str,
-    session_id: str,
-    start: float,
-) -> list[dict[str, Any]]:
-    """Collect only current-run AppWorld events from the Kubernetes log window.
-
-    Raw files and unbounded pod logs are deliberately excluded here.  Both can
-    contain events from an earlier replay with the same dataset session ID,
-    which would make a run look valid even when the current sandbox never
-    reached the backend.
-    """
-    since = (
-        datetime.fromtimestamp(max(0.0, start - 5.0), timezone.utc)
-        .isoformat()
-        .replace("+00:00", "Z")
-    )
-    recent_logs = cluster.run(
-        ["-n", system_ns, "logs", appworld_pod, "--timestamps", "--since-time", since],
-        check=False,
-    )
-    return _decode_json_log_events(recent_logs, session_id, "appworld_tool")
-
-
 def _collect_backend_events(
     cluster: Cluster,
     backend: Any,
@@ -423,14 +398,19 @@ def _collect_backend_events(
     *,
     run_key: str = "",
     end: float | None = None,
-) -> list[dict[str, Any]]:
+    report_path: Path | None = None,
+) -> Admission:
     """Collect only the current session from the resolved backend deployment.
 
-    Newer workload pods emit canonical events to stdout, while the existing
-    backend keeps the same events in its read-only ``/events``
-    endpoint and suppresses request logs.  Read the bounded log window and
-    merge that endpoint, so a partially flushed log cannot drop events for
-    this session; this changes no backend or cluster state.
+    Workload pods emit canonical events to stdout, and the backends also keep
+    the same events in their read-only ``/events`` endpoint.  Read the bounded
+    log window and merge that endpoint, so a partially flushed log cannot drop
+    events for this session; this changes no backend or cluster state.
+
+    Admission is decided by :mod:`trace_replay_sim.backend_contract`.  When the
+    backend recorded events but none of them can be tied to this trace, the
+    backend does not honour the contract of this commit and the run fails with
+    a report instead of writing a header-only CSV.
     """
     if not trace_ids:
         raise ValueError(
@@ -441,34 +421,10 @@ def _collect_backend_events(
         .isoformat()
         .replace("+00:00", "Z")
     )
+    window = (start, end) if end is not None else None
 
-    def current_events(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        # A shared backend may retain older attempts with the same session,
-        # turn and call. Only events carrying this driver's Jaeger trace IDs
-        # are admissible; choose the latest matching duplicate.
-        latest: dict[tuple[Any, Any, str], dict[str, Any]] = {}
-        for event in candidates:
-            event_trace_id = str(event.get("trace_id") or "")
-            event_run_key = str(event.get("run_key") or "")
-            trace_matches = bool(event_trace_id and event_trace_id in trace_ids)
-            run_matches = bool(
-                not event_trace_id
-                and run_key
-                and event_run_key == run_key
-                and end is not None
-                and (start - 5.0) * 1e9
-                <= int(event.get("timestamp_unix_ns") or 0)
-                <= (end + 5.0) * 1e9
-            )
-            if not (trace_matches or run_matches):
-                continue
-            key = (event.get("turn"), event.get("call"), str(event.get("tool") or ""))
-            previous = latest.get(key)
-            if previous is None or int(event.get("timestamp_unix_ns") or 0) >= int(
-                previous.get("timestamp_unix_ns") or 0
-            ):
-                latest[key] = event
-        return list(latest.values())
+    def decide(candidates: list[dict[str, Any]]) -> Admission:
+        return admit(candidates, trace_ids=trace_ids, run_key=run_key, window=window)
 
     # Concurrent experiment controllers read the same shared backend log
     # stream.  A transient API/stream failure would otherwise look like "this
@@ -488,22 +444,99 @@ def _collect_backend_events(
             ],
             check=False,
         )
-        log_events = current_events(
-            _decode_json_log_events(logs, session_id, backend.event_name)
-        )
-        if log_events:
+        log_events = _decode_json_log_events(logs, session_id, backend.event_name)
+        if decide(log_events).accepted:
             break
         if logs.strip() or attempt == 2:
             break
         time.sleep(2.0)
 
     # A log stream can be read mid-flush: earlier events of this trace are
-    # visible while the tail is not. Merge the endpoint so a partial read
-    # cannot truncate the result.
+    # visible while the tail is not. Merge the endpoint, then admit once so a
+    # duplicate seen in both sources keeps the latest copy.
     endpoint_events = _backend_events_from_endpoint(cluster, backend, session_id)
-    if not endpoint_events:
-        return log_events
-    return current_events(log_events + endpoint_events)
+    admission = admit(
+        log_events + endpoint_events,
+        trace_ids=trace_ids,
+        run_key=run_key,
+        window=window,
+        sources={"log": len(log_events), "endpoint": len(endpoint_events)},
+    )
+    report = admission.report(
+        backend=backend.name,
+        namespace=backend.namespace,
+        session_id=session_id,
+        run_key=run_key,
+        trace_ids=sorted(trace_ids),
+        window={"start": start, "end": end},
+    )
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if not admission.admissible:
+        reasons = ", ".join(
+            f"{rejection.reason}={rejection.count}" for rejection in admission.rejected
+        )
+        raise BackendEventContractError(
+            f"backend {backend.namespace}/{backend.name} emitted "
+            f"{admission.candidates} event(s) for session {session_id} and admitted none "
+            f"({reasons}); the deployed backend does not honour the event contract "
+            f"declared by this commit",
+            report,
+        )
+    return admission
+
+
+_PROBE_SCRIPT = (
+    "for py in python python3 /opt/venv/bin/python; do"
+    ' command -v "$py" >/dev/null 2>&1'
+    ' && "$py" -c "$0" 2>/dev/null && exit 0; done; exit 1'
+)
+
+
+def fetch_backend_json(
+    cluster: Cluster, backend: Any, path: str
+) -> dict[str, Any]:
+    """Read a JSON document from a backend's loopback listener.
+
+    The probe runs inside the backend pod because the listener is not exposed
+    outside it, and images differ in which interpreter is on ``PATH`` (the
+    AppWorld image only ships a virtualenv Python), so the probe tries the
+    usual ones.  An unreachable document yields ``{}``; callers decide whether
+    that is fatal.
+    """
+    port = int(getattr(backend, "port", 0) or 0)
+    if not port:
+        return {}
+    code = (
+        "import json,urllib.request;"
+        f"print(json.dumps(json.load(urllib.request.urlopen('http://127.0.0.1:{port}{path}'))))"
+    )
+    raw = cluster.run(
+        [
+            "-n",
+            backend.namespace,
+            "exec",
+            f"deployment/{backend.name}",
+            "--",
+            "sh",
+            "-c",
+            _PROBE_SCRIPT,
+            code,
+        ],
+        check=False,
+    )
+    for line in reversed(str(raw).splitlines()):
+        candidate = line.strip()
+        if not candidate.startswith("{"):
+            continue
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return {}
 
 
 def _backend_events_from_endpoint(
@@ -515,37 +548,8 @@ def _backend_events_from_endpoint(
     from the existing deployment so the controller does not need a new
     Service, port-forward, or pod mutation.
     """
-    port = int(getattr(backend, "port", 0) or 0)
-    if not port:
-        return []
-    fetch = (
-        "import json,urllib.request; "
-        f"print(json.dumps(json.load(urllib.request.urlopen('http://127.0.0.1:{port}/events'))))"
-    )
-    raw = cluster.run(
-        [
-            "-n",
-            backend.namespace,
-            "exec",
-            f"deployment/{backend.name}",
-            "--",
-            "python",
-            "-c",
-            fetch,
-        ],
-        check=False,
-    ).strip()
-    payload: Any = None
-    for line in reversed(raw.splitlines()):
-        candidate = line.strip()
-        if not candidate:
-            continue
-        try:
-            payload = json.loads(candidate)
-            break
-        except json.JSONDecodeError:
-            continue
-    if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+    payload = fetch_backend_json(cluster, backend, "/events")
+    if not isinstance(payload.get("events"), list):
         return []
     return [
         event
