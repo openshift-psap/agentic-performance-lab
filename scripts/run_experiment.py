@@ -40,7 +40,6 @@ from experiment.metrics import _collect_backend_events, _merge_sandbox_cgroup_sa
 from experiment.sandbox_manager import (
     _swe_task_runtime_preflight_code,
     ensure_shared_workspace,
-    rewrite_appworld_claim_name,
     verify_appworld_data,
 )
 from experiment.scheduler import run
@@ -73,7 +72,6 @@ __all__ = [
     "pack_mock_corpus_sessions",
     "parse_tool_cgroup_quota",
     "prepare_workload_corpus",
-    "rewrite_appworld_claim_name",
     "tool_cgroup_quota_cpu_quantity",
     "verify_appworld_data",
     "workspace_name",

@@ -7,6 +7,8 @@
 set -euo pipefail
 
 NAMESPACE="${TRACE_REPLAY_NAMESPACE:-trace-replay}"
+# Must match the ImageStream and BuildConfig names in
+# k8s/browsecompplus-real-build.yaml.
 BUILD="${TRACE_REPLAY_BUILD_NAME:-browsecompplus-real-runtime}"
 TAG="${TRACE_REPLAY_BUILD_TAG:-20261119}"
 

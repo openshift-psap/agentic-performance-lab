@@ -17,6 +17,7 @@ from .run_state import Experiment, ResumeLayout, RunIdentity, Targets, Workloads
 from .sandbox_manager import (
     _resolve_backend_service_endpoints,
     _rewrite_queue_backend_endpoints,
+    assert_backend_contract,
     ensure_appworld_data,
     ensure_workload_backends,
     verify_appworld_data,
@@ -142,7 +143,7 @@ def stage_appworld_data(
 
 
 def verify_backends(cluster: Cluster, workloads: Workloads) -> None:
-    """Require a healthy existing backend for every selected workload."""
+    """Require a healthy backend for every selected workload."""
     for workload in workloads.allocation:
         spec = workloads.backends[workload]
         if not cluster.run(
@@ -155,6 +156,7 @@ def verify_backends(cluster: Cluster, workloads: Workloads) -> None:
             ["-n", spec.namespace, "get", "deployment", spec.name], check=False
         ).strip():
             cluster.wait_rollout_in(spec.namespace, spec.name)
+            assert_backend_contract(cluster, spec)
 
 
 def reserve_backends(

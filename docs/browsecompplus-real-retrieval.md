@@ -14,8 +14,12 @@ is no separate MCP server.
 
 ## Configuration
 
-The default remains the legacy synthetic mode. To enable direct BM25 retrieval,
-install the optional package dependencies and provide the local index path:
+Research runs default to direct BM25 retrieval: the research backend of the
+registry (`k8s/browsecompplus-backend.yaml`) starts with
+`--research-mode browsecompplus` and reads the index from the run's index PVC.
+The synthetic mode remains available for offline work, but it is not what a
+measured run executes. To run the backend by hand, install the optional package
+dependencies and provide a local index path:
 
 ```sh
 pip install '.[browsecomp]'
@@ -79,25 +83,20 @@ errors. It does not store retrieved document text and does not contact
 OpenShift. It is a backend integration test, not an OpenClaw performance run or
 an answer-accuracy evaluation.
 
-## Cluster deployment preparation
+## Cluster deployment
 
-Files prepared for a future owned deployment:
+`k8s/browsecompplus-backend.yaml` is a template, not a manifest to apply by
+hand. The run renders it with the run's resource prefix, namespace, and node,
+and applies the result before any trace is measured. It declares the owned index
+PVC, one backend replica that mounts the source file from the run's ConfigMap,
+and a ClusterIP service.
 
 - `containers/browsecompplus/Dockerfile` builds the Python 3.10, Java 21,
-  Pyserini runtime and HF downloader.
-- `config/backend-manifest.browsecompplus-real.example.json` selects the
-  real-retrieval mode and uses `browsecompplus-real-*` resource names in the existing
-  `trace-replay` namespace.
-- `k8s/browsecompplus-real-backend.yaml` defines an owned PVC, one backend
-  replica, and a ClusterIP service. Pinning the pods to a specific node is left
-  as a commented `nodeSelector` so the manifest applies to a stock cluster.
-
-Before using these files, the runtime image must be built and placed in the
-internal OpenShift image registry, and the selected namespace must have storage
-available for the 8 GiB index PVC. The init container downloads only the
-upstream BM25 files to that PVC; no results, source, or images are uploaded to a
-public service. This repository change does not apply the manifest or inspect
-cluster state. The prior generic backend manifest remains unchanged.
+  Pyserini runtime and HF downloader used by the deployment image.
+- The index PVC is 8 GiB; the init container downloads only the upstream BM25
+  files into it. No results, source, or images are uploaded to a public service.
+- Real retrieval requires the runtime image in the internal registry; the
+  template references the tag produced by the build below.
 
 ### Building the runtime image in the cluster
 
@@ -111,9 +110,10 @@ scripts/build_browsecompplus_image.sh
 The script applies `k8s/browsecompplus-real-build.yaml` (ImageStream plus a
 binary BuildConfig), uploads only
 `containers/browsecompplus/Dockerfile` and `scripts/domain_backend.py`, and
-streams the build log. It outputs
-`image-registry.openshift-image-registry.svc:5000/trace-replay/browsecompplus-real-runtime:latest`,
-which is exactly the tag the backend manifest references.
+streams the build log. `TRACE_REPLAY_BUILD_NAME` must match the ImageStream and
+BuildConfig names in that file. The backend template references
+`image-registry.openshift-image-registry.svc:5000/<namespace>/<prefix>-browsecompplus-runtime:20261119`,
+so the image it names must exist under that reference before a run starts.
 
 The base images (`python:3.10-slim-bookworm`, `eclipse-temurin:21-jre-jammy`) are
 floating tags; pin them by digest if a bit-identical rebuild is required. The
@@ -155,7 +155,7 @@ scripts/browsecompplus_egress.sh delete               # after the run
 prefix and creates one NetworkPolicy per pair
 (`browsecompplus-real-egress-<pair8>`, label
 `app=browsecompplus-real-egress`). Each policy allows exactly that pair's
-sandbox pods to reach the `browsecompplus-real-backend` pods on TCP 8093 via
+sandbox pods to reach the `<prefix>-browsecompplus-backend` pods on TCP 8093 via
 `namespaceSelector` and `podSelector`. Nothing else becomes reachable: no DNS,
 no other Service, no external address. Other runs' sandboxes are never touched.
 Run `apply` right after the sandbox pod appears (the pool needs about 20 s
@@ -169,7 +169,7 @@ the generic `/usr/bin/python3*` and `/opt/conda/...` entries.
 
 The endpoint itself is the Service ClusterIP, not the Service DNS name: the
 runtime corpus is rewritten from
-`http://browsecompplus-real-backend.<namespace>.svc.cluster.local:8093` to
+`http://<prefix>-browsecompplus-backend.<namespace>.svc.cluster.local:8093` to
 `http://<clusterIP>:8093` before the queue is dispatched, so the sandbox never
 needs DNS egress.
 
@@ -181,6 +181,6 @@ scripts/run_browsecompplus_25.sh plan
 scripts/run_browsecompplus_25.sh execute
 ```
 
-The runtime image tag in the backend manifest is a placeholder for the image
-that must first be built and stored in the internal registry. The plan command
-does not install the image or deploy any workload.
+The runtime image tag in the backend template names the image that must first be
+built and stored in the internal registry. The plan command does not install the
+image or deploy any workload.

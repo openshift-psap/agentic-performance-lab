@@ -7,6 +7,7 @@ from trace_replay_sim.backend_registry import (
     BackendConfigurationError,
     load_backends,
     parse_workload_plan,
+    resolve_backends,
     validate_backends,
 )
 
@@ -75,16 +76,26 @@ def test_manifest_override_must_be_real(tmp_path: Path):
         load_backends(manifest)
 
 
-def test_browsecompplus_real_backend_override_is_explicit_and_owned():
-    root = Path(__file__).parents[1]
-    backends = load_backends(root / "config/backend-manifest.browsecompplus-real.example.json")
+def test_browsecompplus_default_is_the_real_owned_backend():
+    backends = resolve_backends(
+        load_backends(None), prefix="aharush", namespace="aharush-agentic-cpu"
+    )
     research = backends["research_deep_search"]
     assert research.research_mode == "browsecompplus"
-    assert research.name == "browsecompplus-real-backend"
-    assert research.service == "browsecompplus-real-backend"
-    assert research.namespace == "trace-replay"
-    assert research.manifest == "k8s/browsecompplus-real-backend.yaml"
-    assert research.pvc == "browsecompplus-real-index"
+    assert research.deployment_mode == "managed"
+    assert research.manifest == "k8s/browsecompplus-backend.yaml"
+    assert research.name == "aharush-browsecompplus-backend"
+    assert research.service == "aharush-browsecompplus-backend"
+    assert research.namespace == "aharush-agentic-cpu"
+
+
+def test_resolving_a_foreign_object_name_is_refused():
+    backends = load_backends(None)
+    backends["software_engineering_qa"] = replace(
+        backends["software_engineering_qa"], name="someone-elses-backend"
+    )
+    with pytest.raises(BackendConfigurationError, match="not relative to the trace-replay prefix"):
+        resolve_backends(backends, prefix="aharush", namespace="aharush-agentic-cpu")
 
 
 def test_browsecompplus_rejects_unknown_research_mode(tmp_path: Path):

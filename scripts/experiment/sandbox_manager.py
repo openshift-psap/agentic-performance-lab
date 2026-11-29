@@ -32,7 +32,15 @@ from .kubernetes import (
     _wait_for_phase,
     _wait_for_pvc_bound,
 )
+from .metrics import fetch_backend_json
 from .trace_manager import create_trace_job
+from trace_replay_sim.backend_contract import SCHEMA, can_prove_identity, missing_declarations
+from trace_replay_sim.backend_manifest import (
+    assert_owned_manifest,
+    render_backend_manifest,
+)
+
+BACKEND_OWNER_LABEL = "trace-replay-experiment"
 
 
 def ensure_shared_workspace(
@@ -1141,17 +1149,6 @@ def verify_appworld_data(
     log_phase(f"appworld: verified pre-populated data PVC {namespace}/{pvc_name}")
 
 
-def rewrite_appworld_claim_name(manifest_text: str, pvc_name: str) -> str:
-    """Point the AppWorld backend manifest at the configured PVC name."""
-    if not re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", pvc_name or ""):
-        raise RuntimeError(f"invalid AppWorld PVC name: {pvc_name!r}")
-    return re.sub(
-        r"(claimName:\s*)[^\s#]+",
-        lambda match: f"{match.group(1)}{pvc_name}",
-        manifest_text,
-    )
-
-
 def ensure_appworld_data(
     cluster: Cluster,
     namespace: str,
@@ -1257,6 +1254,75 @@ def ensure_appworld_data(
         cluster.delete_owned(namespace, "pod", stage_name)
 
 
+def _is_legacy_backend(labels: dict[str, str], name: str) -> bool:
+    """An object an earlier version of this installer created.
+
+    Both labels come from that deployment path only: the per-run owner value
+    and the backend's own object name.  An object that cannot show both is
+    still refused.
+    """
+    return (
+        labels.get("managed-by") == f"{RESOURCE_PREFIX}-experiment"
+        and labels.get("app") == name
+    )
+
+
+def _adopt_legacy_backend(
+    cluster: Cluster, kind: str, namespace: str, name: str
+) -> None:
+    """Migrate a provably-owned backend object to the canonical owner label."""
+    cluster.run(
+        [
+            "-n",
+            namespace,
+            "label",
+            kind,
+            name,
+            f"managed-by={BACKEND_OWNER_LABEL}",
+            "--overwrite",
+        ]
+    )
+    log_phase(f"adopted backend {kind} {namespace}/{name} from an earlier installer")
+
+
+def assert_backend_contract(cluster: Cluster, spec: Any) -> dict[str, Any]:
+    """Require the deployed backend to declare the contract this run applies.
+
+    The collector can only attribute an event to a trace through a declared
+    identity field.  A backend that predates the declaration would record
+    events nobody can admit, so the run stops here -- after the deployment is
+    ready and before any trace is measured -- with the deployment named.
+    """
+    where = f"{spec.namespace}/{spec.name}"
+    health = fetch_backend_json(cluster, spec, "/health")
+    if not health:
+        raise RuntimeError(f"backend {where} did not answer /health")
+    declared = health.get("event_fields")
+    if not isinstance(declared, list) or not declared:
+        raise RuntimeError(
+            f"backend {where} does not declare event_fields on /health; "
+            "it predates the event contract and must be redeployed from this commit"
+        )
+    missing = missing_declarations(declared)
+    if missing:
+        raise RuntimeError(
+            f"backend {where} declares event_fields without {', '.join(missing)}; "
+            "the collector cannot attribute its events to a trace"
+        )
+    if not can_prove_identity(declared):
+        raise RuntimeError(
+            f"backend {where} declares no usable identity: "
+            "trace_id, or run_key together with timestamp_unix_ns"
+        )
+    schema = health.get("event_schema")
+    if schema != SCHEMA:
+        raise RuntimeError(
+            f"backend {where} declares event schema {schema!r}, expected {SCHEMA!r}"
+        )
+    log_phase(f"backend contract verified: {where} ({len(declared)} declared fields)")
+    return health
+
+
 def ensure_workload_backends(
     cluster: Cluster,
     backends: dict[str, Any],
@@ -1266,12 +1332,14 @@ def ensure_workload_backends(
     appworld_task_map: Path | None = None,
     appworld_data_pvc: str | None = None,
 ) -> dict[str, Any]:
-    """Deploy/check only explicitly configured, experiment-owned backends.
+    """Deploy every configured backend from its template, on every run.
 
-    A managed backend manifest must contain resources whose names begin with
-    the configured ``RESOURCE_PREFIX``. Existing managed resources must carry this experiment's
-    ownership label before they are updated. Source changes roll only those
-    owned backend deployments. This function has no generic fixture fallback.
+    There is no "existing backend" mode: the rendered manifest is checked to
+    declare the Deployment and Service the run will call and to stay inside
+    the run's resource prefix, then applied.  Source changes roll only owned
+    backend deployments, and a deployment that predates the event contract
+    stops the run before any trace is measured.  This function has no generic
+    fixture fallback.
     """
     resolved: dict[str, Any] = {}
     for workload in allocation:
@@ -1289,13 +1357,17 @@ def ensure_workload_backends(
                 raw = cluster.run(
                     ["-n", spec.namespace, "get", kind, name, "-o", "json"], check=False
                 ).strip()
-                if raw:
-                    current = json.loads(raw)
-                    labels = current.get("metadata", {}).get("labels") or {}
-                    if labels.get("managed-by") != "trace-replay-experiment":
-                        raise RuntimeError(
-                            f"refusing to update unowned backend {kind} {spec.namespace}/{name}"
-                        )
+                if not raw:
+                    continue
+                labels = json.loads(raw).get("metadata", {}).get("labels") or {}
+                if labels.get("managed-by") == BACKEND_OWNER_LABEL:
+                    continue
+                if _is_legacy_backend(labels, name):
+                    _adopt_legacy_backend(cluster, kind, spec.namespace, name)
+                    continue
+                raise RuntimeError(
+                    f"refusing to update unowned backend {kind} {spec.namespace}/{name}"
+                )
             if not spec.manifest:
                 raise RuntimeError(f"managed backend {workload} has no manifest")
             manifest_path = Path(spec.manifest)
@@ -1369,49 +1441,19 @@ def ensure_workload_backends(
                     "data": source_data,
                 },
             )
-            manifest_text = manifest_path.read_text(encoding="utf-8")
-            if spec.benchmark == "appworld" and appworld_data_pvc:
-                # The checked-in template points at the default claim.  Keep it
-                # usable as-is, but bind a customer-owned PVC when one is
-                # supplied.
-                manifest_text = rewrite_appworld_claim_name(
-                    manifest_text, appworld_data_pvc
-                )
-            # Backend services are single, run-owned control-plane services.
-            # Render their node selector from the requested control node
-            # instead of silently applying the historical hard-coded node
-            # from the checked-in template.
-            manifest_text = re.sub(
-                r"(kubernetes\.io/hostname:\s*)[^\s#]+",
-                rf"\g<1>{cluster.node}",
-                manifest_text,
+            manifest_text = render_backend_manifest(
+                manifest_path,
+                prefix=RESOURCE_PREFIX,
+                namespace=spec.namespace,
+                node=cluster.node,
+                appworld_data_claim=appworld_data_pvc,
             )
-            documents = manifest_text.split("\n---")
-            for document in documents:
-                try:
-                    resource = (
-                        json.loads(document)
-                        if document.lstrip().startswith("{")
-                        else None
-                    )
-                except json.JSONDecodeError:
-                    resource = None
-                if resource:
-                    name = str(resource.get("metadata", {}).get("name") or "")
-                    if name and not name.startswith(f"{RESOURCE_PREFIX}-"):
-                        raise RuntimeError(
-                            f"managed backend manifest contains unowned resource {name}"
-                        )
-                else:
-                    names = re.findall(
-                        r"^\s+name:\s*([A-Za-z0-9][A-Za-z0-9-]*)\s*$",
-                        document,
-                        re.MULTILINE,
-                    )
-                    if names and not names[0].startswith(f"{RESOURCE_PREFIX}-"):
-                        raise RuntimeError(
-                            f"managed backend manifest contains unowned resource {names[0]}"
-                        )
+            assert_owned_manifest(
+                manifest_text,
+                prefix=RESOURCE_PREFIX,
+                deployment=spec.name,
+                service=spec.service,
+            )
             cluster.apply_yaml_in(spec.namespace, manifest_text)
             # The source ConfigMap is mounted at pod start, so an unchanged
             # Deployment template would keep serving stale backend code. Bind
@@ -1460,6 +1502,7 @@ def ensure_workload_backends(
         ).strip()
         if deployment:
             cluster.wait_rollout_in(spec.namespace, spec.name)
+            assert_backend_contract(cluster, spec)
         resolved[workload] = spec
         log_phase(
             f"backend ready: {workload} -> {spec.base_url} ({spec.deployment_mode})"

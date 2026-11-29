@@ -1,22 +1,24 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: trace-replay-swebench-backend
-  namespace: trace-replay
+  name: ${PREFIX}-swebench-backend
+  namespace: ${NAMESPACE}
   labels:
-    app: trace-replay-swebench-backend
+    app: ${PREFIX}-swebench-backend
     managed-by: trace-replay-experiment
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: trace-replay-swebench-backend
+      app: ${PREFIX}-swebench-backend
   template:
     metadata:
       labels:
-        app: trace-replay-swebench-backend
+        app: ${PREFIX}-swebench-backend
         managed-by: trace-replay-experiment
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: ${NODE}
       containers:
         - name: backend
           image: python:3.12-slim
@@ -43,21 +45,21 @@ spec:
       volumes:
         - name: source
           configMap:
-            name: trace-replay-swebench-backend-src
+            name: ${PREFIX}-swebench-backend-src
         - name: sessions
           emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: trace-replay-swebench-backend
-  namespace: trace-replay
+  name: ${PREFIX}-swebench-backend
+  namespace: ${NAMESPACE}
   labels:
-    app: trace-replay-swebench-backend
+    app: ${PREFIX}-swebench-backend
     managed-by: trace-replay-experiment
 spec:
   selector:
-    app: trace-replay-swebench-backend
+    app: ${PREFIX}-swebench-backend
   ports:
     - name: http
       port: 8092

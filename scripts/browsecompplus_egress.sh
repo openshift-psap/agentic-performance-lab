@@ -25,7 +25,8 @@ set -euo pipefail
 ACTION="${1:-status}"
 NS_OPENSSHELL="${TRACE_REPLAY_OPENSHELL_NAMESPACE:-openshell-tracesim}"
 NS_BACKEND="${TRACE_REPLAY_NAMESPACE:-trace-replay}"
-BACKEND_APP="browsecompplus-real-backend"
+# The backend deployment labels its pods app=<prefix>-browsecompplus-backend.
+BACKEND_APP="${TRACE_REPLAY_BACKEND_APP:-${TRACE_REPLAY_RESOURCE_PREFIX:-trace-replay}-browsecompplus-backend}"
 PORT=8093
 # Only sandboxes of the current run are opened up, never other experiments'.
 MATCH="${2:-${TRACE_REPLAY_RUN_PREFIX:-}}"

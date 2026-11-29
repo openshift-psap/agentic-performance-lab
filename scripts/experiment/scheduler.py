@@ -239,7 +239,11 @@ def _select_workloads(args: argparse.Namespace) -> Workloads:
                 args.workload_plan, args.agents, args.traces_per_workload
             )
         )
-        backends = load_backends(args.backend_manifest)
+        backends = resolve_backends(
+            load_backends(args.backend_manifest),
+            prefix=RESOURCE_PREFIX,
+            namespace=args.system_namespace,
+        )
         validate_backends(backends, list(allocation))
         if getattr(args, "attached_agents", None):
             unsupported = [
