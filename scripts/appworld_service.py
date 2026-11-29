@@ -8,11 +8,15 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, Callable, NoReturn, TypeVar
+
+T = TypeVar("T")
 
 
 _SAFE_TOOL_COMPONENT = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -40,6 +44,106 @@ EVENT_TEMPLATE = {
     "result_bytes": 0,
 }
 EVENT_OPTIONAL_FIELDS: tuple[str, ...] = ()
+
+# AppWorld installs SIGALRM handlers for its tool timeouts.  A call that waits
+# longer than this is refused with 503 instead of hanging the agent's client.
+EXECUTION_WAIT_SECONDS = 120.0
+EXECUTION_QUEUE_CAPACITY = 16
+
+
+class ExecutionOverload(RuntimeError):
+    """The execution domain could not admit a tool call in time."""
+
+
+class ExecutionDomain:
+    """Run tool calls on the interpreter's main thread.
+
+    ``signal.signal`` only works on the main thread, and AppWorld relies on it
+    for tool timeouts.  A threaded HTTP server therefore cannot call the
+    library directly; it hands each call to this domain while the main thread
+    runs :meth:`serve_forever`.  The requirement is a type here, not a warning
+    in a docstring: a call either runs on the main thread or fails loudly.
+
+    Capacity is bounded and every wait has a deadline.  A saturated backend
+    answers 503 with a reason, which the replay sees as a failed tool call;
+    it cannot quietly execute calls out of order or stamp an event for a call
+    the agent never received.
+    """
+
+    def __init__(self, capacity: int = EXECUTION_QUEUE_CAPACITY):
+        if capacity < 1:
+            raise ValueError("execution domain capacity must be positive")
+        self._queue: queue.Queue[_Job | None] = queue.Queue(maxsize=capacity)
+        self._lock = threading.Lock()
+        self._stats = {
+            "queued": 0,
+            "in_flight": 0,
+            "completed": 0,
+            "failed": 0,
+            "rejected": 0,
+        }
+
+    def run(self, work: Callable[[], T], *, wait_seconds: float = EXECUTION_WAIT_SECONDS) -> T:
+        """Submit work and wait for its result on this thread."""
+        job = _Job(work=work)
+        deadline = time.monotonic() + wait_seconds
+        try:
+            self._queue.put(job, timeout=wait_seconds)
+        except queue.Full:
+            self._reject("execution queue is full")
+        with self._lock:
+            self._stats["queued"] += 1
+        if not job.done.wait(timeout=max(0.0, deadline - time.monotonic())):
+            self._reject("execution did not complete before the client deadline")
+        if job.error is not None:
+            raise job.error
+        return job.result  # type: ignore[return-value]
+
+    def serve_forever(self, *, max_jobs: int | None = None) -> None:
+        """Execute queued work on the calling (main) thread."""
+        served = 0
+        while max_jobs is None or served < max_jobs:
+            job = self._queue.get()
+            if job is None:
+                return
+            with self._lock:
+                self._stats["in_flight"] += 1
+            try:
+                job.result = job.work()
+            except Exception as exc:  # noqa: BLE001 - reported to the waiting caller
+                job.error = exc
+                with self._lock:
+                    self._stats["failed"] += 1
+            finally:
+                with self._lock:
+                    self._stats["in_flight"] -= 1
+                    self._stats["completed"] += 1
+                job.done.set()
+            served += 1
+
+    def stop(self) -> None:
+        self._queue.put(None)
+
+    def health(self) -> dict[str, Any]:
+        with self._lock:
+            stats = dict(self._stats)
+        stats.update({"queue_depth": self._queue.qsize(), "capacity": self._queue.maxsize})
+        return stats
+
+    def _reject(self, reason: str) -> NoReturn:
+        with self._lock:
+            self._stats["rejected"] += 1
+        raise ExecutionOverload(reason)
+
+
+class _Job:
+    __slots__ = ("work", "done", "result", "error")
+
+    def __init__(self, work: Callable[[], Any]):
+        self.work = work
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
 
 
 def _canonical_arguments(value, key=None):
@@ -119,7 +223,7 @@ class AppWorldAdapter:
                     translated[key] = token
         return translated
 
-    def execute(self, request: dict) -> dict:
+    def execute(self, request: dict, *, enqueued_ns: int | None = None) -> dict:
         session_id = str(request.get("session_id") or "")
         run_key = str(request.get("run_key") or "")
         if run_key and not re.fullmatch(r"[0-9a-f]{32}", run_key):
@@ -153,7 +257,7 @@ class AppWorldAdapter:
                 return reject(f"invalid AppWorld tool component: {name}")
             expression = f"response = apis.{app_name}.{api_name}(**arguments)"
 
-        queued_ns = self._clock_ns()
+        queued_ns = enqueued_ns if enqueued_ns is not None else self._clock_ns()
         with self.lock:
             world_lock = self.world_locks.setdefault(state_key, threading.Lock())
         with world_lock:
@@ -195,51 +299,41 @@ class AppWorldAdapter:
         return {"ok": True, "session_id": session_id, "task_id": task_id, "tool": name, "result": output}
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8090)
-    parser.add_argument("--root", default=os.environ.get("APPWORLD_ROOT", ""))
-    parser.add_argument("--task-map", default=os.environ.get("APPWORLD_TASK_MAP", ""))
-    parser.add_argument("--auth-token", default=os.environ.get("APPWORLD_AUTH_TOKEN", ""))
-    args = parser.parse_args()
-    if not args.root or not args.task_map:
-        raise SystemExit("APPWORLD_ROOT and APPWORLD_TASK_MAP are required")
-    adapter = AppWorldAdapter(args.root, args.task_map)
-
+def build_handler(
+    adapter: AppWorldAdapter, domain: ExecutionDomain, auth_token: str = ""
+) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            if self.path == "/events":
-                with adapter.lock:
-                    body = json.dumps({"events": list(adapter.events)}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if self.path != "/health":
-                self.send_error(404)
-                return
-            body = json.dumps({
-                "ok": True,
-                "service": "appworld",
-                "event_schema": EVENT_SCHEMA,
-                "event_fields": sorted(EVENT_TEMPLATE),
-                "event_optional_fields": list(EVENT_OPTIONAL_FIELDS),
-            }).encode()
-            self.send_response(200)
+        def send_json(self, status: int, payload: dict) -> None:
+            body = json.dumps(payload).encode()
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):  # noqa: N802
+            if self.path == "/events":
+                with adapter.lock:
+                    self.send_json(200, {"events": list(adapter.events)})
+                return
+            if self.path != "/health":
+                self.send_error(404)
+                return
+            self.send_json(200, {
+                "ok": True,
+                "service": "appworld",
+                "event_schema": EVENT_SCHEMA,
+                "event_fields": sorted(EVENT_TEMPLATE),
+                "event_optional_fields": list(EVENT_OPTIONAL_FIELDS),
+                "execution_domain": domain.health(),
+            })
+
         def do_POST(self):  # noqa: N802
             if self.path != "/execute":
                 self.send_error(404)
                 return
-            if args.auth_token:
-                expected = f"Bearer {args.auth_token}"
+            if auth_token:
+                expected = f"Bearer {auth_token}"
                 if not hmac.compare_digest(self.headers.get("Authorization", ""), expected):
                     self.send_error(401, "authorization required")
                     return
@@ -252,22 +346,63 @@ def main() -> int:
                 self.send_error(413, "request is too large")
                 return
             try:
-                response = adapter.execute(json.loads(self.rfile.read(length)))
-                body = json.dumps(response).encode()
-                self.send_response(200 if response.get("ok") else 400)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                request = json.loads(self.rfile.read(length))
+            except json.JSONDecodeError:
+                self.send_error(400, "invalid JSON body")
+                return
+            # The call waits in the domain queue, so its queueing time is
+            # measured from arrival here, not from the moment it starts.
+            enqueued_ns = AppWorldAdapter._clock_ns()
+            try:
+                response = domain.run(
+                    lambda: adapter.execute(request, enqueued_ns=enqueued_ns),
+                    wait_seconds=EXECUTION_WAIT_SECONDS,
+                )
+            except ExecutionOverload as exc:
+                print(json.dumps({"event": "appworld_busy", "error": str(exc)}), flush=True)
+                self.send_json(503, {"ok": False, "error": f"backend busy: {exc}"})
+                return
             except Exception as exc:  # noqa: BLE001
                 print(json.dumps({"event": "appworld_error", "error": str(exc)}), flush=True)
                 self.send_error(500, "internal server error")
+                return
+            self.send_json(200 if response.get("ok") else 400, response)
 
         def log_message(self, format, *args):
-            print(format % args, flush=True)
+            return
 
+    return Handler
+
+
+def start_server(
+    host: str, port: int, handler: type[BaseHTTPRequestHandler]
+) -> ThreadingHTTPServer:
+    """Serve HTTP on worker threads; the caller keeps its main thread free."""
+    server = ThreadingHTTPServer((host, port), handler)
+    threading.Thread(target=server.serve_forever, name="appworld-http", daemon=True).start()
+    return server
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8090)
+    parser.add_argument("--root", default=os.environ.get("APPWORLD_ROOT", ""))
+    parser.add_argument("--task-map", default=os.environ.get("APPWORLD_TASK_MAP", ""))
+    parser.add_argument("--auth-token", default=os.environ.get("APPWORLD_AUTH_TOKEN", ""))
+    args = parser.parse_args()
+    if not args.root or not args.task_map:
+        raise SystemExit("APPWORLD_ROOT and APPWORLD_TASK_MAP are required")
+    adapter = AppWorldAdapter(args.root, args.task_map)
+    domain = ExecutionDomain()
+    server = start_server(args.host, args.port, build_handler(adapter, domain, args.auth_token))
     print(f"AppWorld adapter listening on {args.host}:{args.port}", flush=True)
-    ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+    try:
+        domain.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
     return 0
 
 
