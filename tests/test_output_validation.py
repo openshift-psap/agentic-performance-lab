@@ -47,7 +47,7 @@ def valid_trace(tmp_path):
 
 
 def test_output_validation_accepts_complete_tables(tmp_path):
-    evidence = validate_trace_output(valid_trace(tmp_path), expected_turns=2, expected_tool_calls=1, backend_dir_name="backend")
+    evidence = validate_trace_output(valid_trace(tmp_path), expected_turns=2, expected_tool_calls=1, expected_backend_calls=1, backend_dir_name="backend")
     assert evidence["passed"] is True
     assert evidence["tables"]["data/shell/profile-v2/tables/per_turn_latency.csv"] == 2
 
@@ -57,11 +57,54 @@ def test_output_validation_rejects_first_turn_response_processing(tmp_path):
     path = trace / "data/shell/profile-v2/tables/per_turn_efficiency.csv"
     path.write_text(path.read_text().replace("0,2,5,0,0,0,0", "0,2,5,9,0,0,0", 1))
     with pytest.raises(OutputValidationError, match="turn 0 must not contain response_processing_ms"):
-        validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, backend_dir_name="backend")
+        validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, expected_backend_calls=1, backend_dir_name="backend")
 
 
 def test_output_validation_rejects_missing_resource_table(tmp_path):
     trace = valid_trace(tmp_path)
     (trace / "data/shell/profile-v2/tables/resource_samples.csv").unlink()
     with pytest.raises(OutputValidationError, match="resource_samples.csv"):
-        validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, backend_dir_name="backend")
+        validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, expected_backend_calls=1, backend_dir_name="backend")
+
+
+def test_output_validation_measures_backend_rows_against_backend_calls(tmp_path):
+    """Local tools belong in the shell tables only, not in the backend table."""
+    trace = valid_trace(tmp_path)
+    per_tool = trace / "data/shell/profile-v2" / "per_tool.json"
+    per_tool.write_text('[{"tool":"a"},{"tool":"TodoWrite"}]')
+    per_tool_latency = trace / "data/shell/profile-v2/tables/per_tool_latency.csv"
+    write_csv(
+        per_tool_latency,
+        ["tool_name", "duration_ms"],
+        [{"tool_name": "a", "duration_ms": 6}, {"tool_name": "TodoWrite", "duration_ms": 1}],
+    )
+
+    evidence = validate_trace_output(
+        trace,
+        expected_turns=2,
+        expected_tool_calls=2,
+        expected_backend_calls=1,
+        backend_dir_name="backend",
+    )
+
+    assert evidence["expected_tool_calls"] == 2
+    assert evidence["expected_backend_calls"] == 1
+    assert evidence["tables"]["data/backend/backend_calls.csv"] == 1
+
+
+def test_output_validation_rejects_a_backend_row_shortfall(tmp_path):
+    trace = valid_trace(tmp_path)
+    write_csv(
+        trace / "data/shell/profile-v2/tables/per_tool_latency.csv",
+        ["tool_name", "duration_ms"],
+        [{"tool_name": "a", "duration_ms": 6}, {"tool_name": "b", "duration_ms": 7}],
+    )
+
+    with pytest.raises(OutputValidationError, match="backend_calls.csv expected at least 2 rows"):
+        validate_trace_output(
+            trace,
+            expected_turns=2,
+            expected_tool_calls=2,
+            expected_backend_calls=2,
+            backend_dir_name="backend",
+        )

@@ -74,6 +74,7 @@ def validate_trace_output(
     *,
     expected_turns: int,
     expected_tool_calls: int,
+    expected_backend_calls: int,
     backend_dir_name: str,
 ) -> dict[str, Any]:
     """Validate one trace and return machine-readable evidence.
@@ -82,6 +83,12 @@ def validate_trace_output(
     handled by ``functional_conformance``.  It validates that the performance
     artifacts are complete enough to make the conformance result and tables
     interpretable.
+
+    ``expected_tool_calls`` is every tool call the replay makes, which the
+    shell tables must describe.  ``expected_backend_calls`` is the subset the
+    workload routes to its backend, which is what its own table must describe;
+    a trace can legitimately run local tools (for example ``TodoWrite``) that
+    never reach the backend.
     """
     trace_dir = Path(trace_dir)
     shell = trace_dir / "data/shell"
@@ -213,8 +220,8 @@ def validate_trace_output(
         failures.append(f"per_turn_latency.csv expected {expected_turns} rows")
     if table_evidence.get("data/shell/profile-v2/tables/per_tool_latency.csv") != expected_tool_calls:
         failures.append(f"per_tool_latency.csv expected {expected_tool_calls} rows")
-    if expected_tool_calls and table_evidence.get(f"data/{backend_dir_name}/backend_calls.csv", 0) < expected_tool_calls:
-        failures.append(f"backend_calls.csv expected at least {expected_tool_calls} rows")
+    if expected_backend_calls and table_evidence.get(f"data/{backend_dir_name}/backend_calls.csv", 0) < expected_backend_calls:
+        failures.append(f"backend_calls.csv expected at least {expected_backend_calls} rows")
     if not table_evidence.get("data/shell/profile-v2/tables/resource_samples.csv", 0):
         failures.append("resource_samples.csv has no measurements")
 
@@ -222,6 +229,7 @@ def validate_trace_output(
         "schema": "agentic.trace-replay.output-validation.v2",
         "expected_turns": expected_turns,
         "expected_tool_calls": expected_tool_calls,
+        "expected_backend_calls": expected_backend_calls,
         "observed_turns": len(per_turn) if isinstance(per_turn, list) else 0,
         "observed_tool_calls": len(per_tool) if isinstance(per_tool, list) else 0,
         "cgroup_rows": cgroup_rows,

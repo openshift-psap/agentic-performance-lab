@@ -145,6 +145,18 @@ def _expected_backend_tools(
     return list(expected)
 
 
+def backend_bound_calls(
+    session: dict[str, Any], backend_kind: str
+) -> list[dict[str, Any]]:
+    """Return the recorded calls of ``session`` that belong to its backend.
+
+    One predicate decides both which calls the replay routes to the backend and
+    how many backend events a correct collection must contain, so a trace that
+    also runs local tools cannot be measured against the wrong denominator.
+    """
+    return _expected_backend_tools(_expected_tools(session), backend_kind)
+
+
 def _mock_edges(trace_dir: Path, session_id: str) -> list[dict[str, Any]]:
     rows = [row for row in _read_jsonl(trace_dir / "data/shell/mock_edges.jsonl") if row.get("session_id") == session_id]
     rows = [row for row in rows if not row.get("warmup")]

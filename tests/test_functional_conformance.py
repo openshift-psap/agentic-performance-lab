@@ -2,7 +2,12 @@ import csv
 import json
 from pathlib import Path
 
-from trace_replay_sim.functional_conformance import arguments_sha256, verify_trace, write_report
+from trace_replay_sim.functional_conformance import (
+    arguments_sha256,
+    backend_bound_calls,
+    verify_trace,
+    write_report,
+)
 
 
 def _make_trace(tmp_path: Path, *, wrong_hash: bool = False, wrong_tool: bool = False) -> Path:
@@ -143,3 +148,30 @@ def test_swe_exit_code_mismatch_warns_without_failing(tmp_path):
     assert exit_code_check["mismatched_turn_indices"] == [1]
     assert "1 of 2 measured turns" in exit_code_check["details"]
     assert report["warnings"] == ["swe_recorded_exit_codes"]
+
+
+def test_backend_bound_calls_excludes_local_tools():
+    """A local tool such as TodoWrite never crosses the backend boundary."""
+    session = {
+        "turns": [
+            {"index": 0, "tool_calls": [{"name": "TodoWrite", "arguments": {}}]},
+            {"index": 1, "tool_calls": [{"name": "mcp__environment__finish", "arguments": {}}]},
+            {"index": 2, "tool_calls": [{"name": "TodoWrite", "arguments": {}}]},
+        ]
+    }
+
+    assert [call["name"] for call in backend_bound_calls(session, "appworld")] == [
+        "mcp__environment__finish"
+    ]
+
+
+def test_backend_bound_calls_keeps_every_call_of_a_shell_backend():
+    """SWE replays every recorded shell call through its backend."""
+    session = {
+        "turns": [
+            {"index": 0, "tool_calls": [{"name": "mcp__environment__bash", "arguments": {}}]},
+            {"index": 1, "tool_calls": [{"name": "TodoWrite", "arguments": {}}]},
+        ]
+    }
+
+    assert len(backend_bound_calls(session, "swebench")) == 2
