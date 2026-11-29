@@ -1894,77 +1894,92 @@ def write_concurrency_timeline(rows: list[dict[str, Any]], out: Path) -> dict[st
         "source": "driver summary start_unix/end_unix; excludes preparation and collection",
     }
     (out / "observed_concurrency.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    with (out / "observed_concurrency.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=("start_unix", "end_unix", "duration_s", "active_sessions"))
-        writer.writeheader()
-        writer.writerows(intervals)
+    summary["intervals"] = intervals
     return summary
 
 
+RESOURCE_COMPONENTS = ("openclaw_gateway", "openshell_sandbox")
+RESOURCE_METRICS = ("cpu_cores", "memory_mib")
+RESOURCE_STAT_NAMES = ("p50", "mean", "p95", "peak")
+
+
+def resource_stat_fields() -> list[str]:
+    """Columns carrying one statistic per resource metric, per component."""
+    return [
+        f"{component}_{metric}_{name}"
+        for component in RESOURCE_COMPONENTS
+        for metric in RESOURCE_METRICS
+        for name in RESOURCE_STAT_NAMES
+    ]
+
+
+def trace_resource_stats(trace_dir: Path) -> dict[str, Any]:
+    """Distribution of in-window resource samples for one trace, empty when unmeasured."""
+    source = trace_dir / "data/shell/profile-v2/tables/resource_samples.csv"
+    stats: dict[str, Any] = {field: "" for field in resource_stat_fields()}
+    if not source.exists():
+        return stats
+    with source.open(encoding="utf-8", newline="") as handle:
+        samples = [
+            row for row in csv.DictReader(handle)
+            if str(row.get("within_measured_window", "")).lower() != "false"
+        ]
+    for component in RESOURCE_COMPONENTS:
+        component_rows = [row for row in samples if row.get("component") == component]
+        for metric in RESOURCE_METRICS:
+            values = []
+            for row in component_rows:
+                try:
+                    values.append(float(row[metric]))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            if not values:
+                continue
+            prefix = f"{component}_{metric}"
+            stats[f"{prefix}_p50"] = round(statistics.median(values), 3)
+            stats[f"{prefix}_mean"] = round(statistics.mean(values), 3)
+            stats[f"{prefix}_p95"] = round(percentile(values, 0.95), 3)
+            stats[f"{prefix}_peak"] = round(max(values), 3)
+    return stats
+
+
 def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Path) -> None:
-    """Collect per-trace CSV measurements without rendering figures."""
-    final_latency_fields = (
+    """Write the one exported table of a run: per turn, all traces, with resource distributions."""
+    fields = [
         "trace", "session_id", "workload", "agent", "trace_id", "turn",
         "context_assembly_ms", "response_processing_ms", "openshell_execution_ms",
         "input_tokens", "output_tokens", "prompt_chars", "request_bytes",
-        "input_messages", "input_message_chars",
-    )
-    sources = {
-        "per_turn_latency.csv": "data/shell/profile-v2/tables/per_turn_latency.csv",
-        "per_tool_latency.csv": "data/shell/profile-v2/tables/per_tool_latency.csv",
-        "resource_samples.csv": "data/shell/profile-v2/tables/resource_samples.csv",
-        "resource_summary.csv": "data/shell/profile-v2/tables/resource_summary.csv",
-    }
-    for name, relative in sources.items():
-        combined: list[dict[str, Any]] = []
-        fields = list(final_latency_fields) if name == "per_turn_latency.csv" else ["trace", "session_id", "workload", "agent"]
-        for summary in rows:
-            source = experiment / "traces" / str(summary["trace"]) / relative
-            if not source.exists():
-                continue
-            with source.open(encoding="utf-8", newline="") as handle:
-                reader = csv.DictReader(handle)
-                if name != "per_turn_latency.csv":
-                    for field in reader.fieldnames or []:
-                        if field not in fields:
-                            fields.append(field)
-                for item in reader:
-                    record = {
-                        "trace": summary["trace"], "session_id": summary["session_id"],
-                        "workload": summary["workload"], "agent": summary["agent"], **item,
-                    }
-                    if name == "per_turn_latency.csv":
-                        # The requested final schema aliases the context-to-model-end
-                        # interval as context_assembly_ms. Raw pre-model receipt timing
-                        # remains available in each trace's source profile.
-                        record["context_assembly_ms"] = item.get("context_to_model_end_ms", "")
-                    combined.append(record)
-        with (out / name).open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-            writer.writeheader()
-            writer.writerows(combined)
-    calls = []
+        "input_messages", "input_message_chars", "tool_count",
+        *resource_stat_fields(),
+    ]
+    combined: list[dict[str, Any]] = []
     for summary in rows:
-        trace = experiment / "traces" / str(summary["trace"])
-        source = trace / "data" / ("appworld" if (trace / "data/appworld/backend_calls.csv").exists() else "backend") / "backend_calls.csv"
-        if source.exists():
-            with source.open(encoding="utf-8", newline="") as handle:
-                calls.extend({
+        trace_dir = experiment / "traces" / str(summary["trace"])
+        source = trace_dir / "data/shell/profile-v2/tables/per_turn_latency.csv"
+        if not source.exists():
+            continue
+        stats = trace_resource_stats(trace_dir)
+        with source.open(encoding="utf-8", newline="") as handle:
+            for item in csv.DictReader(handle):
+                record = {
                     "trace": summary["trace"], "session_id": summary["session_id"],
                     "workload": summary["workload"], "agent": summary["agent"], **item,
-                } for item in csv.DictReader(handle))
-    fields = list(dict.fromkeys(key for item in calls for key in item)) or ["trace", "session_id", "workload", "agent", "turn", "call", "tool"]
-    with (out / "backend_calls.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
+                }
+                # The exported table reports the combined context boundary: from the prior
+                # tool result (or the initial harness start) through the model-call end.
+                # The narrower pre-model receipt interval stays in the trace profile.
+                record["context_assembly_ms"] = item.get("context_to_model_end_ms", "")
+                record.update(stats)
+                combined.append(record)
+    with (out / "per_turn_latency.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(calls)
-    latency_path = out / "per_turn_latency.csv"
-    with latency_path.open(encoding="utf-8", newline="") as handle:
-        latency_rows = list(csv.DictReader(handle))
+        writer.writerows(combined)
+
     stages = ("context_assembly_ms", "response_processing_ms", "openshell_execution_ms")
     stage_rows = []
-    for workload in ["all", *sorted({str(row["workload"]) for row in latency_rows})]:
-        selected = latency_rows if workload == "all" else [row for row in latency_rows if row["workload"] == workload]
+    for workload in ["all", *sorted({str(row["workload"]) for row in combined})]:
+        selected = combined if workload == "all" else [row for row in combined if row["workload"] == workload]
         for stage in stages:
             values = []
             for row in selected:
@@ -1973,27 +1988,48 @@ def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Pat
                 except (KeyError, TypeError, ValueError):
                     continue
             stage_rows.append({
-                "workload": workload, "stage": stage, "unit": "ms", "n": len(values),
-                "mean": statistics.mean(values) if values else "",
-                "p50": statistics.median(values) if values else "",
-                "p95": percentile(values, 0.95) if values else "",
-                "min": min(values) if values else "", "max": max(values) if values else "",
+                "workload": workload, "stage": stage, "n": len(values),
+                "mean": round(statistics.mean(values), 1) if values else "",
+                "p50": round(statistics.median(values), 1) if values else "",
+                "p95": round(percentile(values, 0.95), 1) if values else "",
+                "min": round(min(values), 1) if values else "",
+                "max": round(max(values), 1) if values else "",
             })
-    with (out / "stage_latency_summary.csv").open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=("workload", "stage", "unit", "n", "mean", "p50", "p95", "min", "max"))
-        writer.writeheader()
-        writer.writerows(stage_rows)
+    distribution = [
+        "| workload | stage | n | mean | p50 | p95 | min | max |",
+        "|---|---|---|---|---|---|---|---|",
+        *[
+            f"| {row['workload']} | {row['stage']} | {row['n']} | {row['mean']} | "
+            f"{row['p50']} | {row['p95']} | {row['min']} | {row['max']} |"
+            for row in stage_rows
+        ],
+    ]
     (out / "README.md").write_text(
-        "# Experiment measurement tables\n\n"
-        "- `per_turn_latency.csv`: per-turn latency across all traces, identified by trace, session, workload, and agent. In our reporting terminology, `context_assembly_ms` combines agent context preparation, request transfer, and the model-call interval into one wall-clock measure: from the prior tool result (or initial harness start) through the end of the OpenClaw model-call span. The source profile retains the component boundaries for deeper analysis; the final table intentionally reports them together.\n"
-        "- `stage_latency_summary.csv`: per-workload and whole-run latency distributions; `n` counts turns with a measured value.\n"
-        "- `per_tool_latency.csv` and `backend_calls.csv`: OpenClaw tool spans and backend/sandbox call observations. Their timing boundaries differ.\n"
-        "- `resource_samples.csv` and `resource_summary.csv`: component cgroup samples and within-driver-window summaries. A zero sample count means missing coverage, not zero usage.\n"
-        "- `cross_agent_summary.csv`: one trace per row, including validity and resource coverage fields.\n"
-        "- `shared_gateway_resource_summary.csv`, when present: the run-wide OpenShell gateway, which is shared rather than assigned to one agent.\n\n"
-        "Raw telemetry and per-trace table definitions remain under each trace directory.\n",
+        "# Experiment measurement table\n\n"
+        "One CSV per run: `per_turn_latency.csv`, one row per recorded model turn across every "
+        "trace in the run, whether the run holds one trace or many.\n\n"
+        "- Identity and sizes: `trace`, `session_id`, `workload`, `agent`, `trace_id`, `turn`, "
+        "`input_tokens`, `output_tokens`, `prompt_chars`, `request_bytes`, `input_messages`, "
+        "`input_message_chars`. Sizes are growth evidence, not durations.\n"
+        "- `context_assembly_ms`: our reporting definition — agent context preparation, request "
+        "transfer, and the model-call interval as one wall-clock measure, from the prior tool "
+        "result (or the initial harness start) through the end of the OpenClaw model-call span. "
+        "The narrower pre-model receipt interval remains in each trace profile as "
+        "`context_assembly_ms` there, next to `context_boundary_events.csv`.\n"
+        "- `response_processing_ms` and `openshell_execution_ms` keep their source-profile "
+        "boundaries; `tool_count` is the turn's recorded tool calls.\n"
+        "- Resource columns carry the distribution of in-window cgroup samples for that trace, "
+        "per component (`openclaw_gateway`, `openshell_sandbox`) and metric (`cpu_cores`, "
+        "`memory_mib`): `p50`, `mean`, `p95`, `peak`. They repeat on every row of the trace. A "
+        "blank value means the sampler missed that component's window, not zero usage.\n\n"
+        "## Latency distribution\n\n"
+        + "\n".join(distribution)
+        + "\n\nRaw telemetry, tool spans, backend calls, concurrency intervals, and the per-trace "
+        "tables stay beside each trace for audit; `*.json` siblings in this directory keep the "
+        "run-level summaries.\n",
         encoding="utf-8",
     )
+
 
 
 def main() -> int:
@@ -2014,15 +2050,7 @@ def main() -> int:
         (out / "shared_gateway_resource_summary.json").write_text(
             json.dumps(shared_gateway, indent=2) + "\n", encoding="utf-8"
         )
-        with (out / "shared_gateway_resource_summary.csv").open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=["component", *shared_gateway.keys()])
-            writer.writeheader()
-            writer.writerow({"component": "openshell_gateway", **shared_gateway})
     if rows:
-        with (out / "cross_agent_summary.csv").open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-            writer.writeheader()
-            writer.writerows(rows)
         write_combined_tables(args.experiment, rows, out)
     return 0
 
