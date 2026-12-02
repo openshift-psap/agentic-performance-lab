@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import io
 import json
@@ -30,10 +31,12 @@ from .agent_patches import (
     install_swe_preflight_allowlist,
     pin_openshell_cli_version,
     pin_openshell_plugin_version,
+    simulated_timing_env,
 )
 from .config import (
     BASE_JAEGER,
     BASE_MOCK_LLM,
+    BASE_OPENCLAW,
     BASE_OPENCLAW_CONFIG,
     MOCK_CORPUS_CHUNK_BYTES,
     RESOURCE_PREFIX,
@@ -53,7 +56,9 @@ def _ensure_openshell_client_secret(
     source_namespace: str,
     source_name: str,
     target_name: str,
-    oidc_token_path: Path | None = None,
+    *,
+    oidc_secret: str | None = None,
+    oidc_namespace: str | None = None,
 ) -> str:
     """Copy the gateway client bundle into the agent namespace under an owned name.
 
@@ -62,6 +67,33 @@ def _ensure_openshell_client_secret(
     run-scoped copy for the agent pod. Secret data is never logged.
     """
     source = cluster.json(["-n", source_namespace, "get", "secret", source_name])
+    data = dict(source.get("data") or {})
+    if oidc_secret:
+        namespace = oidc_namespace or cluster.namespace
+        oidc_source = cluster.json(["-n", namespace, "get", "secret", oidc_secret])
+        oidc_value = (oidc_source.get("data") or {}).get("oidc_token.json")
+        if not oidc_value:
+            raise RuntimeError(f"OIDC Secret {namespace}/{oidc_secret} has no oidc_token.json key")
+        data["oidc_token.json"] = oidc_value
+
+    # The agent is cloned from this Deployment, which can require additional
+    # authentication files beyond the TLS Secret used by other environments.
+    template = cluster.json(["-n", cluster.namespace, "get", "deployment", BASE_OPENCLAW])
+    pod_spec = template.get("spec", {}).get("template", {}).get("spec", {})
+    needs_oidc = any(
+        "oidc_token.json" in str(part)
+        for container in pod_spec.get("containers", [])
+        if container.get("name") == "gateway"
+        for part in (container.get("command") or []) + (container.get("args") or [])
+    )
+    encoded_oidc = data.get("oidc_token.json")
+    if needs_oidc and not encoded_oidc:
+        raise RuntimeError(
+            "OpenClaw gateway template references oidc_token.json but the client Secret "
+            "does not contain it; set openshell.oidc_secret to a Secret containing that key"
+        )
+    if encoded_oidc:
+        _validate_oidc_token(encoded_oidc)
     existing = cluster.run(
         ["-n", cluster.namespace, "get", "secret", target_name], check=False
     ).strip()
@@ -81,26 +113,40 @@ def _ensure_openshell_client_secret(
             "labels": {"managed-by": "trace-replay-experiment"},
         },
         "type": source.get("type", "Opaque"),
-        "data": source.get("data", {}),
+        "data": data,
     }
-    if oidc_token_path is not None:
-        token_path = oidc_token_path.resolve()
-        if not token_path.is_file():
-            raise RuntimeError(
-                f"OpenShell OIDC access token file is missing: {token_path}"
-            )
-        target["data"]["oidc_token.json"] = base64.b64encode(
-            json.dumps(
-                {
-                    "access_token": token_path.read_text(encoding="utf-8").strip(),
-                    "issuer": "https://aharush-oidc.aharush-agentic-cpu.svc.cluster.local:8443",
-                    "client_id": "aharush-openshell-cli",
-                    "expires_at": int(time.time()) + 36 * 3600,
-                }
-            ).encode("utf-8")
-        ).decode("ascii")
-    cluster.apply_json_in(cluster.namespace, target)
+    cluster.upsert_owned_secret(cluster.namespace, target)
     return target_name
+
+
+def _validate_oidc_token(encoded: str) -> None:
+    """Reject missing or expired token material without logging its contents."""
+    try:
+        value = json.loads(base64.b64decode(encoded, validate=True))
+    except (ValueError, TypeError, binascii.Error, UnicodeDecodeError):
+        raise RuntimeError("oidc_token.json is not valid base64-encoded JSON") from None
+    if not isinstance(value, dict) or not isinstance(value.get("access_token"), str) or not value["access_token"].strip():
+        raise RuntimeError("oidc_token.json has no access_token")
+
+    def check_expiry(expiry: Any, label: str) -> None:
+        if expiry is None:
+            return
+        try:
+            timestamp = float(expiry)
+        except (TypeError, ValueError):
+            raise RuntimeError(f"{label} is not a valid expiration timestamp") from None
+        if not timestamp > time.time():
+            raise RuntimeError(f"{label} has expired; refresh the OIDC Secret")
+
+    check_expiry(value.get("expires_at"), "OIDC token metadata")
+    parts = value["access_token"].split(".")
+    if len(parts) == 3:
+        try:
+            claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        except (ValueError, TypeError, binascii.Error, UnicodeDecodeError):
+            claims = None
+        if isinstance(claims, dict):
+            check_expiry(claims.get("exp"), "OIDC access token")
 
 
 def deploy_agents(
@@ -775,6 +821,9 @@ def ensure_mock_llm_config(
     run_token: str,
     agents: int,
     topology: str,
+    *,
+    simulated_ttft_ms: float | None = None,
+    simulated_itl_ms: float | None = None,
 ) -> MockPlan:
     """Create the run-owned mock corpus and the mocks for one topology."""
     # Keep the run hash in the resource name.  Truncating only the beginning
@@ -892,6 +941,7 @@ def ensure_mock_llm_config(
                     "OTLP_ENDPOINT": f"http://{BASE_JAEGER}.{system_ns}.svc.cluster.local:4318",
                 }
             )
+            env.update(simulated_timing_env(simulated_ttft_ms, simulated_itl_ms))
             container["env"] = [
                 {"name": name, "value": value} for name, value in env.items()
             ]

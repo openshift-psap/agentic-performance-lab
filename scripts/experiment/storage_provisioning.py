@@ -7,15 +7,15 @@ import hashlib
 
 from .config import (
     RESOURCE_PREFIX,
-    STRICT_OWNERSHIP,
     ConfigError,
     agent_name_prefix,
     log_phase,
     workspace_name,
+    workspace_prefix_for,
 )
 from .kubernetes import Cluster
 from .run_state import RunIdentity, Storage, Targets
-from .sandbox_manager import ensure_shared_workspace
+from .sandbox_manager import ensure_shared_workspace, shared_claim_exists
 
 
 def provision_storage(
@@ -26,15 +26,9 @@ def provision_storage(
     node_groups: dict[str, list[int]],
 ) -> Storage:
     """Create or validate the workspace PVCs and derive workspace names."""
-    # OpenShell limits workspace names to 19 characters. In strict mode the
-    # workspace also prefixes the generated Sandbox resource, so retain the
-    # experiment owner's name while leaving room for agent slot 100.
-    default_workspace_prefix = (
-        f"{RESOURCE_PREFIX}-{identity.run_hash[:7]}"
-        if STRICT_OWNERSHIP
-        else f"replay-{identity.run_hash}"
+    workspace_prefix = args.reuse_existing_workspace_prefix or workspace_prefix_for(
+        identity.run_hash
     )
-    workspace_prefix = args.reuse_existing_workspace_prefix or default_workspace_prefix
     agent_prefix = args.reuse_existing_agent_prefix or agent_name_prefix(
         args.out.name, identity.run_hash
     )
@@ -50,7 +44,16 @@ def provision_storage(
     # rejected for multi-node runs because it cannot be mounted safely on both
     # nodes.
     pvcs_by_node: dict[str, str] = {}
-    if args.reuse_gateway_managed_workspaces:
+    # A resumed fleet that names no claim either kept the run-scoped controller
+    # PVC or never had one (gateway-managed workspaces).  The claim itself says
+    # which, so resolve it from the cluster rather than from the flags.
+    resolved_gateway_managed = False
+    if args.resolve_existing_workspaces:
+        run_claim = f"{RESOURCE_PREFIX}-openshell-workspaces-{identity.run_hash}"
+        resolved_gateway_managed = not shared_claim_exists(
+            cluster, args.openshell_namespace, run_claim
+        )
+    if resolved_gateway_managed:
         log_phase(
             "storage: reusing gateway-managed OpenShell workspaces (no controller PVC)"
         )

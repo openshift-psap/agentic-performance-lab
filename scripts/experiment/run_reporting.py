@@ -4,12 +4,33 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
 from trace_replay_sim.cluster_planning import balanced_node_assignments
 from trace_replay_sim.workloads import WORKLOADS
 
 from .config import LOG
 from .run_state import Experiment, Fleet, Workloads
+
+
+def has_measured_traces(out: Path) -> bool:
+    """Whether this run directory already holds a successful trace.
+
+    A resume may rewrite workload backends only while nothing has been
+    measured; after the first successful trace a backend restart would change
+    a variable inside numbers the operator is about to compare.
+    """
+    attempts = out / "attempts.jsonl"
+    if not attempts.exists():
+        return False
+    for line in attempts.read_text(encoding="utf-8").splitlines():
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict) and record.get("ok") is True:
+            return True
+    return False
 
 
 def write_deployment_plan(
@@ -108,6 +129,14 @@ def write_experiment_json(
                 ),
                 "warm_pool_size": fleet.warm_pool_size,
                 "warm_pool_policy": "agent-scoped warm reuse with measured cold-start fallback",
+                "model_pacing": {
+                    "simulator_topology": fleet.mock.topology,
+                    "requested_ttft_ms": args.simulated_ttft,
+                    "requested_itl_ms": args.simulated_itl,
+                    "source": "explicit_override" if (
+                        args.simulated_ttft is not None or args.simulated_itl is not None
+                    ) else "simulator_configuration",
+                },
                 "attached_agents": [
                     {
                         "name": agent.name,

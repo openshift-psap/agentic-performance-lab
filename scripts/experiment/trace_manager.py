@@ -33,6 +33,8 @@ from trace_replay_sim.workloads import (
     split_corpus,
 )
 
+from .cleanup import cleanup_trace_resources, driver_token_secret_name
+from .attach import TokenSecret
 from .config import (
     LOG,
     RESOURCE_PREFIX,
@@ -785,6 +787,7 @@ def create_trace_job(
     driver_url: str | None = None,
     driver_model: str | None = None,
     driver_token: str | None = None,
+    driver_token_secret: TokenSecret | None = None,
     driver_harness: str | None = None,
 ) -> tuple[str, str, Path, str]:
     workload = safe_name(item["workload"])
@@ -842,8 +845,6 @@ def create_trace_job(
         driver_url or f"http://{agent}.{cluster.namespace}.svc.cluster.local:18790",
         "--model",
         driver_model or "openclaw/perf_agent",
-        "--token",
-        driver_token or "change-me-gateway-token",
         "--timeout",
         "1800",
         "--stream",
@@ -878,6 +879,18 @@ def create_trace_job(
             {"name": "results", "mountPath": "/results"},
         ],
     }
+    if driver_token and driver_token_secret:
+        raise ValueError("choose a driver token or Secret reference")
+    secret_name = driver_token_secret_name(job) if driver_token else ""
+    token_env: dict[str, Any] = {"name": "OPENCLAW_TOKEN"}
+    if driver_token_secret:
+        token_env["valueFrom"] = {"secretKeyRef": {"name": driver_token_secret.name, "key": driver_token_secret.key}}
+    elif secret_name:
+        token_env["valueFrom"] = {"secretKeyRef": {"name": secret_name, "key": "token"}}
+    else:
+        token_env["value"] = "change-me-gateway-token"
+    driver_container["env"] = [token_env]
+
     pod_spec: dict[str, Any] = {
         "restartPolicy": "Never",
         "initContainers": [
@@ -960,7 +973,24 @@ def create_trace_job(
             },
         },
     }
-    cluster.apply_json(job_obj)
+    try:
+        if secret_name:
+            cluster.upsert_owned_secret(
+                cluster.namespace,
+                {
+                    "apiVersion": "v1", "kind": "Secret",
+                    "metadata": {
+                        "name": secret_name,
+                        "labels": {"managed-by": "trace-replay-experiment", "run": trace_labels["run"]},
+                    },
+                    "type": "Opaque",
+                    "data": {"token": base64.b64encode(driver_token.encode()).decode("ascii")},
+                },
+            )
+        cluster.apply_json(job_obj)
+    except Exception:
+        cleanup_trace_resources(cluster, "", cm, secret_name)
+        raise
     return job, cm, trace_dir, str(item["session"].get("session_id") or "")
 
 
@@ -1250,6 +1280,7 @@ def collect_trace(
     gateway_container: str = "gateway",
     otel_service: str = "openclaw-gateway-shell",
     pod_listing: PodListingCache | None = None,
+    swe_staged_run_key: str = "",
 ) -> None:
     openclaw_pod, openclaw_node = _gateway_target(
         cluster, pod_selector or f"app={agent}"
@@ -1410,7 +1441,7 @@ def collect_trace(
         session_id,
         start,
         current_trace_ids,
-        run_key=hashlib.sha256(
+        run_key=swe_staged_run_key or hashlib.sha256(
             str(trace_dir.parents[1].resolve()).encode("utf-8")
         ).hexdigest()[:32],
         end=end,

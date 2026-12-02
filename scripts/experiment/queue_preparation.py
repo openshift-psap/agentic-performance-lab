@@ -88,23 +88,7 @@ def prepare_queue(args: argparse.Namespace, workloads: Workloads) -> Experiment:
         raise ConfigError(
             "--agent-indices must contain exactly one agent index per selected trace"
         )
-    # SWE repository transfer requires creating the OpenShell sandbox before
-    # measurement. Such a slot cannot also be presented as a cold sandbox
-    # sample, regardless of the requested partial warm-pool ratio.
-    for position, item in enumerate(queue):
-        slot = (
-            (args.selected_agent_indices[position] - 1)
-            if args.selected_agent_indices
-            else ((position + args.agent_offset) % args.agents)
-        )
-        if (
-            item["workload"] == "software_engineering_qa"
-            and slot >= args.warm_pool_size
-        ):
-            raise ConfigError(
-                f"SWE agent slot {slot + 1} must be in the warm pool because repository staging "
-                "creates its sandbox before measurement; increase --warm-pool-size or change the cohort"
-            )
+    refuse_cold_swe_slots(args, queue)
     swe_task_images_by_agent: list[str | None] = [None] * args.agents
     swe_tasks_by_agent: dict[int, dict[str, Any]] = {}
     swe_items_by_agent: dict[int, dict[str, Any]] = {}
@@ -189,3 +173,31 @@ def prepare_queue(args: argparse.Namespace, workloads: Workloads) -> Experiment:
         swe_script_dirs_by_agent=swe_script_dirs_by_agent,
         swe_command_maps_by_agent=swe_command_maps_by_agent,
     )
+
+
+def refuse_cold_swe_slots(
+    args: argparse.Namespace, queue: list[dict[str, Any]]
+) -> None:
+    """Refuse a SWE trace on a slot the run still presents as a cold sandbox.
+
+    SWE repository transfer creates the OpenShell sandbox before measurement, so
+    such a slot cannot also be a cold sample, whatever warm-pool ratio was
+    asked for.  An adopted agent has no run-owned pool at all: its sandbox
+    already exists in its own workspace, so there is no cold sample to spoil.
+    """
+    if getattr(args, "attached_agents", None):
+        return
+    for position, item in enumerate(queue):
+        slot = (
+            (args.selected_agent_indices[position] - 1)
+            if args.selected_agent_indices
+            else ((position + args.agent_offset) % args.agents)
+        )
+        if (
+            item["workload"] == "software_engineering_qa"
+            and slot >= args.warm_pool_size
+        ):
+            raise ConfigError(
+                f"SWE agent slot {slot + 1} must be in the warm pool because repository staging "
+                "creates its sandbox before measurement; increase --warm-pool-size or change the cohort"
+            )

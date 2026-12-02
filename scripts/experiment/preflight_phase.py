@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 
+from .config import assert_owned_target, log_phase
 from .kubernetes import (
     Cluster,
     _balance_workloads_across_nodes,
@@ -17,9 +18,11 @@ from .run_state import Experiment, ResumeLayout, RunIdentity, Targets, Workloads
 from .sandbox_manager import (
     _resolve_backend_service_endpoints,
     _rewrite_queue_backend_endpoints,
+    appworld_data_ready,
     assert_backend_contract,
     ensure_appworld_data,
     ensure_workload_backends,
+    resolve_appworld_data_claim,
     verify_appworld_data,
 )
 
@@ -122,28 +125,48 @@ def appworld_tool_endpoint(
     )
 
 
-def stage_appworld_data(
+def reconcile_appworld_data(
     args: argparse.Namespace, cluster: Cluster, workloads: Workloads, targets: Targets
-) -> None:
-    """Stage or verify the AppWorld dataset the backend reads."""
-    namespace = workloads.backends["personal_assistant"].namespace
+) -> str:
+    """Return the AppWorld claim the selected traces need, repairing it first.
+
+    A run that selects ``pa`` has already declared that it needs AppWorld, so
+    the dataset is derived from the fleet rather than from operator flags: an
+    existing backend names the claim it mounts, a populated claim is reused as
+    is, and only a missing dataset is staged.  ``--skip-appworld-staging``
+    remains the explicit "never write to this claim" mode.
+    """
+    spec = workloads.backends["personal_assistant"]
+    namespace = spec.namespace
+    node = targets.nodes[0]
+    claim = resolve_appworld_data_claim(cluster, namespace, args.appworld_data_pvc)
     if args.skip_appworld_staging:
-        verify_appworld_data(
-            cluster, namespace, targets.nodes[0], args.appworld_data_pvc
-        )
-    else:
-        ensure_appworld_data(
-            cluster,
-            namespace,
-            targets.nodes[0],
-            args.appworld_data_pvc,
-            args.workspace_storage_class,
-            args.appworld_data,
-        )
+        verify_appworld_data(cluster, namespace, node, claim)
+        return claim
+    if appworld_data_ready(cluster, namespace, claim):
+        log_phase(f"appworld: reusing populated data claim {namespace}/{claim}")
+        return claim
+    ensure_appworld_data(
+        cluster,
+        namespace,
+        node,
+        claim,
+        args.workspace_storage_class,
+        args.appworld_data,
+    )
+    return claim
 
 
-def verify_backends(cluster: Cluster, workloads: Workloads) -> None:
-    """Require a healthy backend for every selected workload."""
+def verify_backends(
+    cluster: Cluster, workloads: Workloads, *, restart_unhealthy: bool = False,
+) -> None:
+    """Require every selected workload's backend to be deployed and serving.
+
+    A run that resumes a fleet does not rewrite workload backends, so this is
+    the only gate between the queue and measured traces: a selected workload
+    whose backend is absent or stale must stop the run here, not inside a
+    trace.
+    """
     for workload in workloads.allocation:
         spec = workloads.backends[workload]
         if not cluster.run(
@@ -152,9 +175,26 @@ def verify_backends(cluster: Cluster, workloads: Workloads) -> None:
             raise RuntimeError(
                 f"backend service is missing for {workload}: {spec.namespace}/{spec.service}"
             )
-        if cluster.run(
+        if not cluster.run(
             ["-n", spec.namespace, "get", "deployment", spec.name], check=False
         ).strip():
+            raise RuntimeError(
+                f"backend deployment is missing for {workload}: "
+                f"{spec.namespace}/{spec.name}; deploy it from its manifest before "
+                "resuming a run that needs it"
+            )
+        try:
+            cluster.wait_rollout_in(spec.namespace, spec.name)
+            assert_backend_contract(cluster, spec)
+        except RuntimeError:
+            if not restart_unhealthy or spec.deployment_mode != "managed":
+                raise
+            assert_owned_target(spec.namespace, spec.name)
+            deployment = cluster.json(["-n", spec.namespace, "get", "deployment", spec.name])
+            if deployment.get("metadata", {}).get("labels", {}).get("managed-by") != "trace-replay-experiment":
+                raise
+            log_phase(f"attach: restarting unhealthy benchmark backend {spec.namespace}/{spec.name}")
+            cluster.run(["-n", spec.namespace, "rollout", "restart", f"deployment/{spec.name}"])
             cluster.wait_rollout_in(spec.namespace, spec.name)
             assert_backend_contract(cluster, spec)
 
@@ -166,23 +206,36 @@ def reserve_backends(
     experiment: Experiment,
     identity: RunIdentity,
     resume: ResumeLayout | None,
+    appworld_data_pvc: str | None = None,
+    repair_backends: bool = False,
 ) -> list[str]:
     """Ensure workload backends are healthy and return the agent placement."""
+
+    def ensure_backends() -> None:
+        ensure_workload_backends(
+            cluster,
+            workloads.backends,
+            workloads.allocation,
+            identity.backend_run_id,
+            appworld_task_map=args.appworld_task_map
+            if workloads.appworld_selected
+            else None,
+            appworld_data_pvc=appworld_data_pvc
+            if workloads.appworld_selected
+            else None,
+        )
+
     if resume is not None:
-        verify_backends(cluster, workloads)
+        # A resume holds backends constant once anything was measured; before
+        # that a repair is free, so a run that died in deployment heals instead
+        # of requiring a separate backend pass.
+        if repair_backends:
+            log_phase("resume: repairing workload backends before any trace runs")
+            ensure_backends()
+        else:
+            verify_backends(cluster, workloads)
         return list(resume.agent_nodes or [])
-    ensure_workload_backends(
-        cluster,
-        workloads.backends,
-        workloads.allocation,
-        identity.backend_run_id,
-        appworld_task_map=args.appworld_task_map
-        if workloads.appworld_selected
-        else None,
-        appworld_data_pvc=args.appworld_data_pvc
-        if workloads.appworld_selected
-        else None,
-    )
+    ensure_backends()
     additional_pods_by_node = {args.target_nodes[0]: 1}  # run-scoped mock LLM
     agent_nodes = _capacity_aware_agent_assignments(
         cluster,

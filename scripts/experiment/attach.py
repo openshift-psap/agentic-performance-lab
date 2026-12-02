@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
+import os
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -16,9 +19,10 @@ if TYPE_CHECKING:
 LOG = logging.getLogger(__name__)
 
 SCHEMA = "trace-replay/attached-agent/v1"
-REBIND_POLICIES = ("forbid", "restore", "keep")
+REBIND_POLICIES = ("forbid", "restore", "keep", "none")
 _DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 _PATH_SEGMENT = re.compile(r"^(?:\*|[A-Za-z0-9_-]+)$")
+_SECRET_KEY = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class AttachError(RuntimeError):
@@ -36,6 +40,12 @@ class ModelEndpoint:
 
 
 @dataclass(frozen=True)
+class TokenSecret:
+    name: str
+    key: str
+
+
+@dataclass(frozen=True)
 class AttachedAgent:
     """One running agent that this run must not deploy."""
 
@@ -44,7 +54,7 @@ class AttachedAgent:
     service: str
     port: int
     model: str
-    token: str
+    token: str = field(repr=False)
     harness: str
     workspace: str
     pod_selector: str
@@ -53,6 +63,8 @@ class AttachedAgent:
     rebind: str
     model_endpoint: ModelEndpoint | None = None
     node: str = ""
+    token_env: str = ""
+    token_secret: TokenSecret | None = None
 
     def driver_url(self, namespace: str) -> str:
         """URL the replay driver uses to reach this agent."""
@@ -79,11 +91,18 @@ def load_attached_agents(path: str | Path) -> list[AttachedAgent]:
     entries = payload.get("agents")
     if not isinstance(entries, list) or not entries:
         raise AttachError("attached-agent manifest requires a non-empty agents list")
+    return parse_attached_agents(entries)
+
+
+def parse_attached_agents(entries: list[dict[str, Any]]) -> list[AttachedAgent]:
+    """Validate attachment entries held in memory or supplied in a manifest."""
+    if not entries:
+        raise AttachError("attachment requires at least one agent")
     agents = [_parse_agent(index, entry) for index, entry in enumerate(entries)]
     names = [agent.name for agent in agents]
     if len(set(names)) != len(names):
         raise AttachError("attached-agent manifest repeats an agent name")
-    deployments = [agent.deployment for agent in agents]
+    deployments = [agent.deployment for agent in agents if agent.deployment]
     if len(set(deployments)) != len(deployments):
         raise AttachError("attached-agent manifest repeats a deployment")
     return agents
@@ -118,6 +137,29 @@ def resolve_attached_agents(
             )
         resolved.append(replace(agent, node=node))
     return resolved
+
+
+def validate_agent_credentials(cluster: Cluster, agents: list[AttachedAgent]) -> None:
+    """Check credentials before creating any workload resources."""
+    for agent in agents:
+        if agent.token_env and not agent.token:
+            raise AttachError(f"set the attached gateway token environment variable: {agent.token_env}")
+        ref = agent.token_secret
+        if not ref:
+            continue
+        try:
+            secret = cluster.json(["-n", cluster.namespace, "get", "secret", ref.name])
+        except Exception as exc:
+            raise AttachError(
+                f"cannot read token Secret {cluster.namespace}/{ref.name} for agent {agent.name}"
+            ) from exc
+        value = (secret.get("data") or {}).get(ref.key)
+        try:
+            decoded = base64.b64decode(value, validate=True) if isinstance(value, str) else b""
+        except (ValueError, binascii.Error):
+            decoded = b""
+        if not decoded or not decoded.strip():
+            raise AttachError(f"token Secret {cluster.namespace}/{ref.name} has no valid non-empty key {ref.key}")
 
 
 def live_base_urls(cluster: Cluster, agent: AttachedAgent) -> list[str]:
@@ -182,15 +224,34 @@ def restore_model_endpoint(
     LOG.info("attached agent %s: restored its model endpoint", agent.name)
 
 
+def _verify_rebind_target(cluster: Cluster, agent: AttachedAgent) -> None:
+    """Only change configuration for a dedicated benchmark deployment."""
+    from .config import assert_owned_target
+
+    endpoint = _require_endpoint(agent)
+    for name in (agent.deployment, endpoint.configmap):
+        assert_owned_target(cluster.namespace, name)
+    deployment = cluster.json(["-n", cluster.namespace, "get", "deployment", agent.deployment])
+    configmap = cluster.json(["-n", cluster.namespace, "get", "configmap", endpoint.configmap])
+    for obj in (deployment, configmap):
+        labels = obj.get("metadata", {}).get("labels", {})
+        if labels.get("managed-by") != "trace-replay-experiment":
+            raise AttachError(f"refusing to rebind {agent.name}: Deployment and ConfigMap must be benchmark-owned")
+    volumes = deployment.get("spec", {}).get("template", {}).get("spec", {}).get("volumes", [])
+    if not any(volume.get("configMap", {}).get("name") == endpoint.configmap for volume in volumes):
+        raise AttachError(f"refusing to rebind {agent.name}: Deployment does not mount {endpoint.configmap}")
+
+
 @contextmanager
 def model_endpoint_lease(
     cluster: Cluster, agent: AttachedAgent, mock_url: str
 ) -> Iterator[None]:
     """Keep the agent pointed at the run mock for the duration of the run."""
-    if agent.rebind == "forbid":
+    if agent.rebind in ("none", "forbid"):
         verify_live_base_urls(cluster, agent, mock_url)
         yield
         return
+    _verify_rebind_target(cluster, agent)
     previous = (
         _read_endpoint_config(cluster, agent)[0] if agent.rebind == "restore" else None
     )
@@ -206,53 +267,80 @@ def _parse_agent(index: int, entry: Any) -> AttachedAgent:
     if not isinstance(entry, dict):
         raise AttachError(f"agent[{index}] must be a JSON object")
     deployment = _required_string(entry, "deployment", index)
-    service = str(entry.get("service") or deployment)
-    name = str(entry.get("name") or deployment)
-    for label, value in (
-        ("name", name),
-        ("deployment", deployment),
-        ("service", service),
-    ):
+    if entry.get("endpoint"):
+        raise AttachError(f"agent[{index}] must use its in-cluster Service, without an endpoint URL")
+    service = str(entry.get("service") or deployment).strip()
+    name = str(entry.get("name") or deployment).strip()
+    for label, value in (("name", name), ("deployment", deployment), ("service", service)):
         if not _DNS_LABEL.fullmatch(value):
             raise AttachError(f"agent[{index}] has an invalid {label}: {value!r}")
     port = entry.get("port", 18790)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise AttachError(f"agent[{index}] has an invalid port: {port!r}")
-    rebind = str(entry.get("rebind") or "forbid").strip().lower()
-    if rebind not in REBIND_POLICIES:
-        raise AttachError(
-            f"agent[{index}] has rebind {rebind!r}; expected one of {REBIND_POLICIES}"
-        )
     endpoint_payload = entry.get("model_endpoint")
-    endpoint = None
+    endpoint_config = None
     if endpoint_payload is not None:
         if not isinstance(endpoint_payload, dict):
             raise AttachError(f"agent[{index}].model_endpoint must be a JSON object")
-        endpoint = ModelEndpoint(
+        endpoint_config = ModelEndpoint(
             configmap=_required_string(endpoint_payload, "configmap", index),
             key=str(endpoint_payload.get("key") or "openclaw.json"),
             path=str(endpoint_payload.get("path") or "models.providers.*.baseUrl"),
             live_file=_required_string(endpoint_payload, "live_file", index),
         )
-        _validate_json_path(endpoint.path, index)
-    if rebind != "forbid" and endpoint is None:
+        _validate_json_path(endpoint_config.path, index)
+    raw_rebind = entry.get("rebind")
+    # The default never changes an attached agent's configuration. The live
+    # endpoint must still be verified against this run's mock before replay.
+    rebind = str(raw_rebind).strip().lower() if raw_rebind else "none"
+    if rebind not in REBIND_POLICIES:
+        raise AttachError(
+            f"agent[{index}] has rebind {rebind!r}; expected one of {REBIND_POLICIES}"
+        )
+    if rebind not in ("forbid", "none") and endpoint_config is None:
         raise AttachError(
             f"agent[{index}] declares rebind={rebind!r} without model_endpoint"
         )
+    token = str(entry.get("token") or "").strip()
+    token_env = str(entry.get("token_env") or "").strip()
+    raw_secret = entry.get("token_secret")
+    if sum(bool(value) for value in (token, token_env, raw_secret is not None)) > 1:
+        raise AttachError(f"agent[{index}] must choose token, token_env, or token_secret")
+    token_secret = None
+    if raw_secret is not None:
+        if not isinstance(raw_secret, dict) or set(raw_secret) != {"name", "key"}:
+            raise AttachError(f"agent[{index}].token_secret requires name and key")
+        secret_name = raw_secret.get("name")
+        secret_key = raw_secret.get("key")
+        if (not isinstance(secret_name, str) or len(secret_name) > 253 or any(
+            len(part) > 63 or not _DNS_LABEL.fullmatch(part) for part in secret_name.split(".")
+        )):
+            raise AttachError(f"agent[{index}].token_secret has an invalid name")
+        if not isinstance(secret_key, str) or len(secret_key) > 253 or not _SECRET_KEY.fullmatch(secret_key):
+            raise AttachError(f"agent[{index}].token_secret has an invalid key")
+        token_secret = TokenSecret(secret_name, secret_key)
+    if token_env:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
+            raise AttachError(f"agent[{index}] has an invalid token_env name")
+        token = os.environ.get(token_env, "").strip()
     return AttachedAgent(
         name=name,
         deployment=deployment,
         service=service,
         port=port,
         model=_required_string(entry, "model", index),
-        token=_required_string(entry, "token", index),
+        token=token,
+        token_env=token_env,
+        token_secret=token_secret,
         harness=str(entry.get("harness") or "openclaw"),
-        workspace=_required_string(entry, "workspace", index),
-        pod_selector=str(entry.get("pod_selector") or f"app={deployment}"),
+        workspace=str(entry.get("workspace") or "").strip(),
+        pod_selector=str(
+            entry.get("pod_selector") or (f"app={deployment}" if deployment else "")
+        ),
         container=str(entry.get("container") or "gateway"),
         jaeger_service=str(entry.get("jaeger_service") or "openclaw-gateway-shell"),
         rebind=rebind,
-        model_endpoint=endpoint,
+        model_endpoint=endpoint_config,
     )
 
 
@@ -276,7 +364,10 @@ def _validate_json_path(path: str, index: int) -> None:
 
 def _require_endpoint(agent: AttachedAgent) -> ModelEndpoint:
     if agent.model_endpoint is None:
-        raise AttachError(f"attached agent {agent.name} has no model_endpoint")
+        raise AttachError(
+            f"attached agent {agent.name} has no model_endpoint; declare it in "
+            "fleet.agents so the run can verify the live model configuration"
+        )
     return agent.model_endpoint
 
 
@@ -329,9 +420,10 @@ def _write_endpoint_config(cluster: Cluster, agent: AttachedAgent, text: str) ->
             endpoint.configmap,
             "--type",
             "merge",
-            "-p",
-            json.dumps({"data": {endpoint.key: text}}),
-        ]
+            "--patch-file",
+            "/dev/stdin",
+        ],
+        input_text=json.dumps({"data": {endpoint.key: text}}),
     )
 
 

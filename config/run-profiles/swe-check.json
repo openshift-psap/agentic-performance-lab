@@ -1,0 +1,44 @@
+{
+  "schema": "trace-replay/profile/v2",
+  "cluster": {
+    "nodes": [
+      "worker-example"
+    ],
+    "namespace": "example-benchmark",
+    "system_namespace": "example-benchmark"
+  },
+  "openshell": {
+    "namespace": "example-openshell",
+    "gateway_endpoint": "https://openshell.example-openshell.svc.cluster.local:8080",
+    "gateway_name": "openshell",
+    "client_secret": "openshell-client-tls"
+  },
+  "agent_image": "quay.io/example/openclaw:benchmark",
+  "ownership": {
+    "prefix": "example",
+    "strict": true,
+    "namespaces": [
+      "example-benchmark",
+      "example-openshell"
+    ]
+  },
+  "storage": {
+    "access_mode": "ReadWriteOnce"
+  },
+  "mock": {
+    "topology": "shared"
+  },
+  "run": {
+    "corpus": "data/replay.json",
+    "traces": {
+      "swe": 1
+    },
+    "mode": "plan",
+    "out": "results/examples/swe-check",
+    "warm_pool": 1
+  },
+  "fleet": {
+    "mode": "deploy"
+  },
+  "description": "Plan one SWE trace with its task image and one warm slot."
+}

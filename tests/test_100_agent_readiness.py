@@ -306,8 +306,8 @@ def test_sandbox_wrapper_injects_cpu_limit_at_create_time():
     }
     changed = install_pinned_openshell_wrapper(
         deployment,
-        "diadochos-hqxzk-gpu-h100-lljhv",
-        "aharush-test",
+        "worker-example",
+        "example-test",
         None,
         sandbox_cpu_limit="500m",
     )
@@ -466,9 +466,13 @@ class _RecordingTraceCluster:
     def __init__(self):
         self.configmaps: list[dict] = []
         self.jobs: list[dict] = []
+        self.secrets: list[dict] = []
 
     def upsert_owned_configmap(self, namespace, value):
         self.configmaps.append(value)
+
+    def upsert_owned_secret(self, namespace, value):
+        self.secrets.append(value)
 
     def apply_json(self, value):
         self.jobs.append(value)
@@ -576,11 +580,46 @@ def test_strict_ownership_rejects_existing_cluster_names(monkeypatch):
     from experiment import config
 
     monkeypatch.setattr(config, "STRICT_OWNERSHIP", True)
-    monkeypatch.setattr(config, "RESOURCE_PREFIX", "aharush")
-    monkeypatch.setattr(config, "OWNED_NAMESPACES", {"aharush-agentic-cpu"})
+    monkeypatch.setattr(config, "RESOURCE_PREFIX", "example")
+    monkeypatch.setattr(config, "OWNED_NAMESPACES", {"example-agentic-cpu"})
 
-    experiment.assert_owned_target("aharush-agentic-cpu", "aharush-swebench-backend")
+    experiment.assert_owned_target("example-agentic-cpu", "example-swebench-backend")
     with pytest.raises(RuntimeError, match="strict ownership refused"):
-        experiment.assert_owned_target("trace-replay", "aharush-swebench-backend")
+        experiment.assert_owned_target("trace-replay", "example-swebench-backend")
     with pytest.raises(RuntimeError, match="strict ownership refused"):
-        experiment.assert_owned_target("aharush-agentic-cpu", "trace-replay-swebench-backend")
+        experiment.assert_owned_target("example-agentic-cpu", "trace-replay-swebench-backend")
+
+
+def test_attached_job_uses_secret_reference_instead_of_token_in_args(tmp_path):
+    cluster = _RecordingTraceCluster()
+    item = {"workload": "customer_support_ops", "index": 0, "session": {"session_id": "fixture"}}
+    create_trace_job(
+        cluster, item, "agent-01", tmp_path, "trace-replay", "run1",
+        driver_token="fixture-token",
+    )
+    assert "fixture-token" not in json.dumps(cluster.jobs)
+    assert "fixture-token" not in json.dumps(cluster.configmaps)
+    driver = cluster.jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert "--token" not in driver["args"]
+    assert driver["env"] == [{
+        "name": "OPENCLAW_TOKEN",
+        "valueFrom": {"secretKeyRef": {
+            "name": cluster.secrets[0]["metadata"]["name"], "key": "token",
+        }},
+    }]
+
+
+def test_attached_job_uses_existing_secret_without_copying_it(tmp_path):
+    from experiment.attach import TokenSecret
+
+    cluster = _RecordingTraceCluster()
+    item = {"workload": "customer_support_ops", "index": 0, "session": {"session_id": "fixture"}}
+    create_trace_job(
+        cluster, item, "agent-01", tmp_path, "trace-replay", "run1",
+        driver_token_secret=TokenSecret("agent-auth", "gateway-token"),
+    )
+    driver = cluster.jobs[0]["spec"]["template"]["spec"]["containers"][0]
+    assert driver["env"] == [{"name": "OPENCLAW_TOKEN", "valueFrom": {
+        "secretKeyRef": {"name": "agent-auth", "key": "gateway-token"},
+    }}]
+    assert cluster.secrets == []

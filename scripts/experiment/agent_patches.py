@@ -242,6 +242,18 @@ fs.writeFileSync(sshDestination, sshCode);
     return changed
 
 
+def simulated_timing_env(ttft_ms: float | None, itl_ms: float | None) -> dict[str, str]:
+    """Build the same explicit pacing override for every simulator topology."""
+    if ttft_ms is None and itl_ms is None:
+        return {}
+    return {
+        "REPLAY_TIMING": "humaneval-vllm-c1",
+        "SIMULATED_TIMING_OVERRIDE": "1",
+        "SIMULATED_TTFT_MS": str(ttft_ms if ttft_ms is not None else 0),
+        "SIMULATED_ITL_MS": str(itl_ms if itl_ms is not None else 0),
+    }
+
+
 def install_local_mock_sidecar(
     deployment_obj: dict[str, Any],
     *,
@@ -307,24 +319,10 @@ def install_local_mock_sidecar(
             "value": f"http://{BASE_JAEGER}.{cluster.namespace}.svc.cluster.local:4318",
         },
     ]
-    if simulated_ttft_ms is not None or simulated_itl_ms is not None:
-        _mock_env.extend(
-            [
-                {"name": "SIMULATED_TIMING_OVERRIDE", "value": "1"},
-                {
-                    "name": "SIMULATED_TTFT_MS",
-                    "value": str(
-                        simulated_ttft_ms if simulated_ttft_ms is not None else 0
-                    ),
-                },
-                {
-                    "name": "SIMULATED_ITL_MS",
-                    "value": str(
-                        simulated_itl_ms if simulated_itl_ms is not None else 0
-                    ),
-                },
-            ]
-        )
+    timing = simulated_timing_env(simulated_ttft_ms, simulated_itl_ms)
+    if timing:
+        _mock_env = [item for item in _mock_env if item["name"] not in timing]
+        _mock_env.extend({"name": name, "value": value} for name, value in timing.items())
     spec["containers"].append(
         {
             "name": "mock-llm",

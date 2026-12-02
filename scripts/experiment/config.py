@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 from datetime import datetime
@@ -14,7 +15,7 @@ from typing import Any
 
 from trace_replay_sim.cluster_planning import parse_target_nodes, validate_agent_count
 
-from .attach import AttachError, AttachedAgent, load_attached_agents
+from .attach import AttachError, AttachedAgent, load_attached_agents, parse_attached_agents
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -33,7 +34,7 @@ RESOURCE_PREFIX = os.environ.get("TRACE_REPLAY_RESOURCE_PREFIX", "trace-replay")
 # stable name in the agent pod's CLI config keeps every call (exec, upload,
 # ssh-config) on one resolvable identity.
 OPENSHELL_GATEWAY_NAME = os.environ.get(
-    "TRACE_REPLAY_OPENSHELL_GATEWAY_NAME", "aharush-tracesim"
+    "TRACE_REPLAY_OPENSHELL_GATEWAY_NAME", "openshell-tracesim"
 ).strip()
 
 STRICT_OWNERSHIP = os.environ.get("TRACE_REPLAY_STRICT_OWNERSHIP", "").lower() in {
@@ -351,6 +352,22 @@ def agent_name_prefix(out_name: str, run_hash: str) -> str:
     return f"{RESOURCE_PREFIX}-{safe_name(out_name)[:max_out_name].rstrip('-')}-{run_hash}-openclaw"
 
 
+def run_hash_for(out: Path) -> str:
+    """The run identity token: the only thing a run directory has to say."""
+    return hashlib.sha256(str(out.resolve()).encode("utf-8")).hexdigest()[:8]
+
+
+def workspace_prefix_for(run_hash: str) -> str:
+    """The OpenShell workspace prefix a run directory owns."""
+    # OpenShell limits workspace names to 19 characters; the strict prefix
+    # keeps the owner's name and leaves room for agent slot 100.
+    return (
+        f"{RESOURCE_PREFIX}-{run_hash[:7]}"
+        if STRICT_OWNERSHIP
+        else f"replay-{run_hash}"
+    )
+
+
 def parse_workspace_pvcs(
     spec: str | None, target_nodes: tuple[str, ...]
 ) -> dict[str, str]:
@@ -503,10 +520,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--appworld-data-pvc",
-        default=os.environ.get(
-            "TRACE_REPLAY_APPWORLD_DATA_PVC", "trace-replay-appworld-data"
+        default=os.environ.get("TRACE_REPLAY_APPWORLD_DATA_PVC") or None,
+        help=(
+            "override the RWO claim the AppWorld backend mounts; by default the "
+            "controller reuses the claim an existing backend already mounts "
+            f"(else {RESOURCE_PREFIX}-appworld-data)"
         ),
-        help="RWO PVC used by the AppWorld backend",
     )
     parser.add_argument(
         "--skip-appworld-staging",
@@ -575,6 +594,14 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--openshell-oidc-secret",
+        help="Secret containing oidc_token.json for the OpenShell CLI (optional)",
+    )
+    parser.add_argument(
+        "--openshell-oidc-secret-namespace",
+        help="namespace of the OIDC Secret; defaults to the agent namespace",
+    )
+    parser.add_argument(
         "--node",
         default=os.environ.get("TRACE_REPLAY_NODE"),
         help="backwards-compatible single target node",
@@ -626,16 +653,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reuse-agents", action="store_true")
     parser.add_argument(
         "--reuse-existing-agent-prefix",
-        help="reuse only this owned run's OpenClaw deployment prefix",
+        help=(
+            "escape hatch on resume: the owned agent prefix, for a run directory "
+            "that was moved or built under another resource prefix"
+        ),
     )
     parser.add_argument(
         "--reuse-existing-workspace-prefix",
-        help="reuse only this owned run's workspace prefix",
+        help="escape hatch on resume: the owned workspace prefix, used with the agent prefix",
     )
     parser.add_argument(
         "--resume-existing-run",
         action="store_true",
-        help="resume an owned partial fleet without recreating running agents",
+        help=(
+            "continue the fleet recorded under --out; its agent and workspace "
+            "prefixes are derived from the run directory and verified on the cluster"
+        ),
     )
     parser.add_argument(
         "--skip-resume-agent-reconcile",
@@ -643,8 +676,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="on a resume, trust the already reconciled owned fleet and skip the full 100-slot rewrite",
     )
     parser.add_argument(
+        "--repair-backends",
+        action="store_true",
+        help=(
+            "on a resume, re-apply the selected workload backends even after "
+            "traces were measured; without it a resume repairs backends only "
+            "while the run has no successful trace"
+        ),
+    )
+    parser.add_argument(
         "--resume-preferred-node",
-        help="healthy approved node for missing or pending agents during --resume-existing-run",
+        help=(
+            "node for missing agents during --resume-existing-run; derived when "
+            "--nodes names exactly one node"
+        ),
     )
     parser.add_argument(
         "--deployment-only",
@@ -758,9 +803,17 @@ def _validate_attach_mode(
 def parse_args(
     argv: list[str] | None = None,
     parser: argparse.ArgumentParser | None = None,
+    *,
+    attached_entries: list[dict[str, Any]] | None = None,
 ) -> argparse.Namespace:
     """Parse and validate controller arguments."""
     args = (parser or build_parser()).parse_args(argv)
+    for name in ("simulated_ttft", "simulated_itl"):
+        value = getattr(args, name)
+        if value is not None and (not math.isfinite(value) or value < 0):
+            raise ConfigError(f"--{name.replace('_', '-')} must be a finite non-negative number")
+    if args.openshell_oidc_secret_namespace and not args.openshell_oidc_secret:
+        raise ConfigError("--openshell-oidc-secret-namespace requires --openshell-oidc-secret")
     if args.backends_only and args.plan:
         raise ConfigError(
             "--backends-only requires --execute and cannot be combined with --plan"
@@ -774,9 +827,15 @@ def parse_args(
     if not args.backends_only and args.out is None:
         raise ConfigError("--out is required unless --backends-only is used")
     attached_agents: list[AttachedAgent] = []
-    if args.attach_agent is not None:
+    if args.attach_agent is not None and attached_entries is not None:
+        raise ConfigError("choose a profile fleet or --attach-agent")
+    if args.attach_agent is not None or attached_entries is not None:
         try:
-            attached_agents = load_attached_agents(args.attach_agent)
+            attached_agents = (
+                parse_attached_agents(attached_entries)
+                if attached_entries is not None
+                else load_attached_agents(args.attach_agent)
+            )
         except AttachError as exc:
             raise ConfigError(str(exc)) from exc
         _validate_attach_mode(args, attached_agents)
@@ -901,21 +960,50 @@ def parse_args(
         raise ConfigError(
             "--skip-resume-agent-reconcile requires --resume-existing-run"
         )
+    if (
+        args.skip_resume_agent_reconcile
+        and (args.simulated_ttft is not None or args.simulated_itl is not None)
+        and os.environ.get("TRACE_REPLAY_MOCK_TOPOLOGY", "sidecar").strip().lower() == "sidecar"
+    ):
+        raise ConfigError(
+            "simulated timing for sidecars requires agent reconciliation on resume"
+        )
+    if args.repair_backends and not (args.resume_existing_run or attached_agents):
+        raise ConfigError("--repair-backends requires a resumed or attached fleet")
     if args.resume_existing_run:
-        if (
-            not args.reuse_existing_agent_prefix
-            or not args.reuse_existing_workspace_prefix
-        ):
-            raise ConfigError(
-                "--resume-existing-run requires the owned agent and workspace prefixes"
-            )
+        # The run directory names its own fleet: both prefixes are derived from
+        # the path hash, so continuing a run needs one flag.  Explicit prefixes
+        # stay available as the escape hatch for a fleet built under another
+        # resource prefix or moved to a different path.
+        identity = run_hash_for(args.out)
+        args.derived_resume_prefixes = not (
+            args.reuse_existing_agent_prefix or args.reuse_existing_workspace_prefix
+        )
+        args.reuse_existing_agent_prefix = (
+            args.reuse_existing_agent_prefix
+            or agent_name_prefix(args.out.name, identity)
+        )
+        args.reuse_existing_workspace_prefix = (
+            args.reuse_existing_workspace_prefix or workspace_prefix_for(identity)
+        )
         if not args.resume_preferred_node:
-            raise ConfigError("--resume-existing-run requires --resume-preferred-node")
+            if len(target_nodes) != 1:
+                raise ConfigError(
+                    "--resume-existing-run needs --resume-preferred-node when "
+                    "--nodes names more than one node"
+                )
+            args.resume_preferred_node = target_nodes[0]
         if args.resume_preferred_node not in target_nodes:
             raise ConfigError("--resume-preferred-node must be included in --nodes")
-        if args.workspace_access_mode != "ReadWriteOnce":
+        # A resumed fleet keeps the workspaces it already has.  Per-node
+        # ReadWriteOnce claims cannot be derived from the run path, so name
+        # them; a shared ReadWriteMany claim is resolved from the cluster.
+        if args.workspace_access_mode == "ReadWriteOnce" and set(workspace_pvcs) != set(
+            target_nodes
+        ):
             raise ConfigError(
-                "--resume-existing-run currently requires the existing per-node ReadWriteOnce workspaces"
+                "--resume-existing-run reuses the fleet's ReadWriteOnce workspaces; "
+                "name one --workspace-pvcs NODE=PVC per target node"
             )
         # A resumed fleet may safely run a filtered queue when explicit
         # session IDs and matching agent indices are supplied.  This keeps the
@@ -933,11 +1021,11 @@ def parse_args(
             )
     if args.deployment_only and not args.execute:
         raise ConfigError("--deployment-only requires --execute")
-    # Older explicitly-owned OpenShell fleets may use the gateway-managed
-    # workspace (no controller PVC).  Reusing such a fleet must not force a
-    # new PVC or attach an unrelated volume; fresh runs still require the
-    # normal RWX/RWO storage checks below.
-    reuse_gateway_managed_workspaces = (
+    # A reused fleet with no claim named on the command line kept one of two
+    # storage shapes: the run-scoped controller PVC, or gateway-managed
+    # workspaces that have no controller PVC at all.  The cluster knows which,
+    # so resolve it from the existing claim instead of guessing from the flags.
+    resolve_existing_workspaces = (
         bool(args.reuse_existing_agent_prefix)
         and bool(args.reuse_existing_workspace_prefix)
         and not args.workspace_pvc
@@ -945,7 +1033,7 @@ def parse_args(
     )
     if (
         args.reuse_existing_agent_prefix
-        and not reuse_gateway_managed_workspaces
+        and not resolve_existing_workspaces
         and not args.workspace_pvc
         and not workspace_pvcs
         and args.workspace_access_mode == "ReadWriteMany"
@@ -984,5 +1072,5 @@ def parse_args(
     args.sandbox_cpu_limit = sandbox_cpu_limit
     args.selected_session_ids = selected_session_ids
     args.selected_agent_indices = selected_agent_indices
-    args.reuse_gateway_managed_workspaces = reuse_gateway_managed_workspaces
+    args.resolve_existing_workspaces = resolve_existing_workspaces
     return args

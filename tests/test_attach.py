@@ -1,4 +1,5 @@
 import json
+import base64
 import sys
 from pathlib import Path
 
@@ -51,6 +52,13 @@ class FakeCluster:
             return json.loads(
                 json.dumps(self.configmaps[args[args.index("configmap") + 1]])
             )
+        if "deployment" in args:
+            return {
+                "metadata": {"labels": {"managed-by": "trace-replay-experiment"}},
+                "spec": {"template": {"spec": {"volumes": [
+                    {"configMap": {"name": f"{args[-1]}-config"}},
+                ]}}},
+            }
         if "pods" in args:
             return {"items": self.pods}
         return {"metadata": {"name": args[-1]}}
@@ -61,7 +69,7 @@ class FakeCluster:
         self.calls.append(args)
         if "patch" in args:
             name = args[args.index("configmap") + 1]
-            payload = json.loads(args[args.index("-p") + 1])
+            payload = json.loads(input_text)
             self.configmaps[name].setdefault("data", {}).update(payload["data"])
             return ""
         if "rollout" in args and "restart" in args:
@@ -95,7 +103,8 @@ def _cluster_with_config(
     }
     original = json.dumps(config, indent=2)
     cluster.configmaps[attach._require_endpoint(agent).configmap] = {
-        "metadata": {"name": attach._require_endpoint(agent).configmap},
+        "metadata": {"name": attach._require_endpoint(agent).configmap,
+                     "labels": {"managed-by": "trace-replay-experiment"}},
         "data": {attach._require_endpoint(agent).key: original},
     }
     cluster.services.add(agent.service)
@@ -107,14 +116,14 @@ def test_manifest_parses_agent_and_defaults(tmp_path):
     assert agent.name == "my-agent"
     assert agent.service == "my-agent"
     assert agent.port == 18790
-    assert agent.rebind == "forbid"
+    assert agent.rebind == "none"
     assert agent.pod_selector == "app=my-agent"
     assert agent.container == "gateway"
     assert agent.jaeger_service == "openclaw-gateway-shell"
     assert agent.driver_url("ns") == "http://my-agent.ns.svc.cluster.local:18790"
 
 
-@pytest.mark.parametrize("field", ["deployment", "model", "token", "workspace"])
+@pytest.mark.parametrize("field", ["deployment", "model"])
 def test_manifest_requires_connection_fields(tmp_path, field):
     path = _manifest(tmp_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -184,12 +193,34 @@ def test_rebind_and_restore_round_trip(tmp_path):
     assert cluster.restarts == 2
 
 
-def test_forbid_policy_never_writes(tmp_path):
+@pytest.mark.parametrize("policy", ["none", "forbid"])
+def test_unmodified_policy_verifies_endpoint_without_writes(tmp_path, policy):
     cluster, _ = _cluster_with_config(tmp_path, mock_url="http://mock:8080/v1")
-    agent = attach.load_attached_agents(_manifest(tmp_path))[0]
+    agent = attach.load_attached_agents(_manifest(tmp_path, rebind=policy))[0]
     with attach.model_endpoint_lease(cluster, agent, "http://mock:8080/v1"):
         pass
     assert not [call for call in cluster.calls if "patch" in call or "rollout" in call]
+
+
+@pytest.mark.parametrize("policy", ["none", "forbid"])
+def test_unmodified_policy_refuses_wrong_endpoint(tmp_path, policy):
+    cluster, _ = _cluster_with_config(tmp_path)
+    agent = attach.load_attached_agents(_manifest(tmp_path, rebind=policy))[0]
+    with pytest.raises(attach.AttachError, match="does not use the run mock"):
+        with attach.model_endpoint_lease(cluster, agent, "http://mock:8080/v1"):
+            pytest.fail("replay must not start")
+    assert not [call for call in cluster.calls if "patch" in call or "rollout" in call]
+
+
+def test_default_policy_requires_endpoint_to_verify(tmp_path):
+    path = _manifest(tmp_path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["agents"][0].pop("model_endpoint")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    agent = attach.load_attached_agents(path)[0]
+    with pytest.raises(attach.AttachError, match="declare it in fleet.agents"):
+        with attach.model_endpoint_lease(FakeCluster(), agent, "http://mock:8080/v1"):
+            pytest.fail("replay must not start")
 
 
 def test_verify_rejects_stale_endpoint(tmp_path):
@@ -302,3 +333,94 @@ def test_attached_fleet_reuses_agent_workspaces(tmp_path):
     assert fleet.agent_bindings == [("my-agent", "my-workspace", "")]
     assert fleet.warm_pool_size == 0
     assert fleet.attached == [agent]
+
+
+def test_reject_url_only_agents():
+    with pytest.raises(attach.AttachError, match="deployment"):
+        attach.parse_attached_agents(
+            [{"name": "remote", "endpoint": "https://agent.example.com", "model": "replay"}]
+        )
+
+
+def test_reject_endpoint_override_for_in_cluster_agent():
+    with pytest.raises(attach.AttachError, match="in-cluster Service"):
+        attach.parse_attached_agents(
+            [{"deployment": "agent", "endpoint": "https://agent.example.com", "model": "replay"}]
+        )
+
+
+def test_gateway_token_can_be_loaded_in_memory(monkeypatch):
+    monkeypatch.setenv("REPLAY_TEST_TOKEN", "fixture-token")
+    [agent] = attach.parse_attached_agents(
+        [{"deployment": "agent", "model": "replay", "token_env": "REPLAY_TEST_TOKEN"}]
+    )
+    assert agent.token == "fixture-token"
+    assert "fixture-token" not in repr(agent)
+
+
+def test_agent_secret_is_checked_without_exposing_token():
+    [agent] = attach.parse_attached_agents([{
+        "deployment": "agent", "model": "replay",
+        "token_secret": {"name": "agent-auth", "key": "gateway-token"},
+    }])
+    class SecretCluster:
+        namespace = "ns"
+        def json(self, args):
+            assert args == ["-n", "ns", "get", "secret", "agent-auth"]
+            return {"data": {"gateway-token": base64.b64encode(b"fixture-token").decode()}}
+
+    attach.validate_agent_credentials(SecretCluster(), [agent])
+    assert agent.token == ""
+    assert "fixture-token" not in repr(agent)
+
+
+@pytest.mark.parametrize("entry", [
+    {"token_secret": {"name": "invalid/name", "key": "token"}},
+    {"token_secret": {"name": "invalid..name", "key": "token"}},
+    {"token_secret": {"name": "auth", "key": ""}},
+    {"token_secret": {"name": "auth", "key": "token", "namespace": "other"}},
+    {"token_secret": {"name": "auth", "key": "token"}, "token_env": "TEST_TOKEN"},
+    {"token_secret": {"name": "auth", "key": "token"}, "token": "value"},
+])
+def test_invalid_or_conflicting_token_secret_rejected(entry):
+    with pytest.raises(attach.AttachError):
+        attach.parse_attached_agents([{"deployment": "agent", "model": "replay", **entry}])
+
+
+@pytest.mark.parametrize("data", [{}, {"token": ""}, {"token": "not-base64"}, {"token": "IA=="}])
+def test_missing_or_invalid_secret_value_fails_before_run(data):
+    [agent] = attach.parse_attached_agents([{
+        "deployment": "agent", "model": "replay",
+        "token_secret": {"name": "agent-auth", "key": "token"},
+    }])
+    class SecretCluster:
+        namespace = "ns"
+        def json(self, args):
+            return {"data": data}
+    with pytest.raises(attach.AttachError, match="no valid non-empty key"):
+        attach.validate_agent_credentials(SecretCluster(), [agent])
+
+
+def test_missing_or_inaccessible_secret_fails_without_disclosing_error():
+    [agent] = attach.parse_attached_agents([{
+        "deployment": "agent", "model": "replay",
+        "token_secret": {"name": "agent-auth", "key": "token"},
+    }])
+    class SecretCluster:
+        namespace = "ns"
+        def json(self, args):
+            raise RuntimeError("sensitive server error")
+    with pytest.raises(attach.AttachError, match="cannot read token Secret") as error:
+        attach.validate_agent_credentials(SecretCluster(), [agent])
+    assert "sensitive server error" not in str(error.value)
+
+
+def test_rebind_refuses_an_unowned_configmap_before_changing_it(tmp_path):
+    cluster, _ = _cluster_with_config(tmp_path)
+    [agent] = attach.load_attached_agents(_manifest(tmp_path, rebind="restore"))
+    cluster.configmaps[agent.model_endpoint.configmap]["metadata"]["labels"] = {}
+    with pytest.raises(attach.AttachError, match="benchmark-owned"):
+        with attach.model_endpoint_lease(cluster, agent, "http://mock:8080/v1"):
+            pytest.fail("unowned agent was rebound")
+    assert not any("patch" in args for args in cluster.calls)
+    assert cluster.restarts == 0

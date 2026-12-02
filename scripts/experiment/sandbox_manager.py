@@ -43,6 +43,11 @@ from trace_replay_sim.backend_manifest import (
 BACKEND_OWNER_LABEL = "trace-replay-experiment"
 
 
+def shared_claim_exists(cluster: Cluster, namespace: str, name: str) -> bool:
+    """True when the namespace already holds this workspace claim."""
+    return bool(cluster.run(["-n", namespace, "get", "pvc", name], check=False).strip())
+
+
 def ensure_shared_workspace(
     cluster: Cluster,
     openshell_ns: str,
@@ -1088,6 +1093,49 @@ def _appworld_backend_pvc(cluster: Cluster, namespace: str, pod: str) -> str:
                 (volume.get("persistentVolumeClaim") or {}).get("claimName") or ""
             )
     return ""
+
+
+def default_appworld_data_claim() -> str:
+    """The claim this run would create when no dataset is already on the node."""
+    return f"{RESOURCE_PREFIX}-appworld-data"
+
+
+def resolve_appworld_data_claim(
+    cluster: Cluster, namespace: str, configured: str | None
+) -> str:
+    """Pick the claim the AppWorld backend should mount.
+
+    An explicit ``--appworld-data-pvc`` wins.  Otherwise reuse the claim the
+    backend left on the node: that is the dataset an earlier run staged, and
+    creating a second copy under a new default name would both waste the
+    transfer and hide the real state.  Only when nothing is deployed yet does
+    the run fall back to the claim it owns.
+    """
+    if configured:
+        return str(configured)
+    pod = _appworld_backend_pod(cluster, namespace)
+    if pod:
+        claim = _appworld_backend_pvc(cluster, namespace, pod)
+        if claim:
+            log_phase(
+                f"appworld: backend {namespace}/{pod} already mounts data claim {claim}"
+            )
+            return claim
+    claim = default_appworld_data_claim()
+    log_phase(f"appworld: no deployed backend names a data claim; using {claim}")
+    return claim
+
+
+def appworld_data_ready(cluster: Cluster, namespace: str, pvc_name: str) -> bool:
+    """Whether a running backend already serves the complete dataset.
+
+    Reading through the backend pod is the only check that needs no second
+    mount of the RWO claim and no write to it.
+    """
+    pod = _appworld_backend_pod(cluster, namespace)
+    if not pod or _appworld_backend_pvc(cluster, namespace, pod) != pvc_name:
+        return False
+    return _appworld_data_present(cluster, namespace, pod)
 
 
 def verify_appworld_data(
