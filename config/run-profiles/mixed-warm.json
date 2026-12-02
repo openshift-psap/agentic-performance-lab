@@ -1,0 +1,53 @@
+{
+  "schema": "trace-replay/profile/v2",
+  "cluster": {
+    "nodes": [
+      "worker-example"
+    ],
+    "namespace": "example-benchmark",
+    "system_namespace": "example-benchmark"
+  },
+  "openshell": {
+    "namespace": "example-openshell",
+    "gateway_endpoint": "https://openshell.example-openshell.svc.cluster.local:8080",
+    "gateway_name": "openshell",
+    "client_secret": "openshell-client-tls"
+  },
+  "agent_image": "quay.io/example/openclaw:benchmark",
+  "ownership": {
+    "prefix": "example",
+    "strict": true,
+    "namespaces": [
+      "example-benchmark",
+      "example-openshell"
+    ]
+  },
+  "storage": {
+    "access_mode": "ReadWriteOnce",
+    "allow_shared_pvc": true
+  },
+  "mock": {
+    "topology": "shared"
+  },
+  "run": {
+    "corpus": "data/replay.json",
+    "traces": {
+      "swe": 1,
+      "pa": 1,
+      "research": 1,
+      "cust": 1
+    },
+    "mode": "plan",
+    "out": "results/examples/mixed-warm",
+    "warm_pool": 4
+  },
+  "fleet": {
+    "mode": "deploy",
+    "reuse": true,
+    "reconcile_agents": false
+  },
+  "description": "Plan to resume a fleet prepared for the same four sample traces.",
+  "arguments": {
+    "--workspace-pvcs": "worker-example=example-existing-workspaces"
+  }
+}

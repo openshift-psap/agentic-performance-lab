@@ -1,0 +1,47 @@
+{
+  "schema": "trace-replay/profile/v2",
+  "cluster": {
+    "nodes": [
+      "worker-example"
+    ],
+    "namespace": "example-benchmark",
+    "system_namespace": "example-benchmark"
+  },
+  "openshell": {
+    "namespace": "example-openshell",
+    "gateway_endpoint": "https://openshell.example-openshell.svc.cluster.local:8080",
+    "gateway_name": "openshell",
+    "client_secret": "openshell-client-tls"
+  },
+  "agent_image": "quay.io/example/openclaw:benchmark",
+  "ownership": {
+    "prefix": "example",
+    "strict": true,
+    "namespaces": [
+      "example-benchmark",
+      "example-openshell"
+    ]
+  },
+  "storage": {
+    "access_mode": "ReadWriteOnce",
+    "allow_shared_pvc": true
+  },
+  "mock": {
+    "topology": "shared"
+  },
+  "run": {
+    "corpus": "data/replay.json",
+    "traces": {
+      "swe": 1,
+      "pa": 1,
+      "research": 1,
+      "cust": 1
+    },
+    "mode": "plan",
+    "out": "results/examples/predeploy-agents"
+  },
+  "fleet": {
+    "mode": "deploy"
+  },
+  "description": "Plan the four-workload fleet. When switching to execute, set arguments.--deployment-only to true to stop after preparation."
+}

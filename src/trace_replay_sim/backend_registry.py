@@ -1,20 +1,15 @@
-"""Declarative workload-backend registry for the cluster experiment.
-
-The trace corpus contains four workload profiles, but a corpus label is not a
-backend.  This module makes that distinction explicit: the controller must
-resolve a stateful backend, verify its health, and record its identity before
-it creates any OpenClaw agents.  Missing backends are a hard preflight error;
-the development fixture is never selected implicitly.
-"""
 
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+import re
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from .workloads import WORKLOADS, WORKLOAD_LABELS
+
+DEFAULT_PREFIX = "trace-replay"
 
 
 @dataclass(frozen=True)
@@ -31,9 +26,11 @@ class BackendSpec:
     event_name: str
     real_backend: bool
     deployment_mode: str
+    research_mode: str = "synthetic"
     image: str | None = None
     endpoint: str | None = None
     manifest: str | None = None
+    pvc: str | None = None
     notes: str = ""
 
     @property
@@ -99,6 +96,7 @@ DEFAULT_BACKENDS: dict[str, BackendSpec] = {
         event_name="browsecompplus_tool",
         real_backend=True,
         deployment_mode="managed",
+        research_mode="browsecompplus",
         manifest="k8s/browsecompplus-backend.yaml",
         notes="Owned stateful search/document environment for replay profiling.",
     ),
@@ -138,8 +136,20 @@ def _validate_override(workload: str, value: dict[str, Any]) -> BackendSpec:
         raise BackendConfigurationError(
             f"backend override for {workload} is not marked real_backend=true; refusing to use a replay fixture as a real workload backend"
         )
-    if merged["deployment_mode"] not in {"existing", "managed"}:
-        raise BackendConfigurationError(f"unsupported deployment_mode for {workload}: {merged['deployment_mode']}")
+    if workload == "research_deep_search" and merged.get("research_mode") not in {"synthetic", "browsecompplus"}:
+        raise BackendConfigurationError(
+            "research backend research_mode must be 'synthetic' or 'browsecompplus'"
+        )
+    if merged["deployment_mode"] != "managed":
+        raise BackendConfigurationError(
+            f"backend override for {workload} is {merged['deployment_mode']!r}; "
+            "every experiment backend is deployed from its template on every run, "
+            "so 'existing' backends are not accepted"
+        )
+    if not merged.get("manifest"):
+        raise BackendConfigurationError(
+            f"backend override for {workload} has no manifest template"
+        )
     return BackendSpec(**{key: merged[key] for key in BackendSpec.__dataclass_fields__})
 
 
@@ -221,12 +231,43 @@ def validate_backends(backends: dict[str, BackendSpec], workloads: list[str]) ->
             continue
         if not spec.real_backend:
             failures.append(f"{workload}: {spec.notes}")
-        if spec.deployment_mode == "missing":
-            failures.append(f"{workload}: deployment is missing")
     if failures:
         raise BackendConfigurationError(
             "workload backend gate failed before cluster mutation:\n- " + "\n- ".join(failures)
         )
+
+
+def resolve_backends(
+    backends: dict[str, BackendSpec], *, prefix: str, namespace: str
+) -> dict[str, BackendSpec]:
+    """Address registry backends in a run's resource prefix and namespace.
+
+    The registry names objects after the default prefix (``trace-replay-*``);
+    a run with another prefix must call exactly the objects its templates
+    render.  Doing that rewrite in one place keeps the Deployment the run
+    applies and the Service it calls from drifting apart.
+    """
+    if not prefix or not namespace:
+        raise BackendConfigurationError("backend prefix and namespace are required")
+    if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", prefix):
+        raise BackendConfigurationError(f"invalid resource prefix: {prefix!r}")
+
+    def addressed(value: str) -> str:
+        if not value.startswith(DEFAULT_PREFIX + "-"):
+            raise BackendConfigurationError(
+                f"backend object name is not relative to the {DEFAULT_PREFIX} prefix: {value}"
+            )
+        return f"{prefix}{value[len(DEFAULT_PREFIX):]}"
+
+    return {
+        workload: replace(
+            spec,
+            namespace=namespace,
+            name=addressed(spec.name),
+            service=addressed(spec.service),
+        )
+        for workload, spec in backends.items()
+    }
 
 
 def plan_payload(backends: dict[str, BackendSpec], allocation: dict[str, int]) -> dict[str, Any]:

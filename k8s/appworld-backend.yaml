@@ -1,29 +1,46 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: trace-replay-appworld-backend
+  name: ${PREFIX}-appworld-backend
+  namespace: ${NAMESPACE}
   labels:
+    app: ${PREFIX}-appworld-backend
     managed-by: trace-replay-experiment
     component: workload-backend
     workload: personal_assistant
 spec:
   replicas: 1
+  # One AppWorld world set per pod: the adapter keeps process-local state in a
+  # single RWO data volume.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
-      app: trace-replay-appworld-backend
+      app: ${PREFIX}-appworld-backend
   template:
     metadata:
       labels:
-        app: trace-replay-appworld-backend
+        app: ${PREFIX}-appworld-backend
         managed-by: trace-replay-experiment
         component: workload-backend
         workload: personal_assistant
     spec:
+      nodeSelector:
+        kubernetes.io/hostname: ${NODE}
+      securityContext:
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: appworld
           image: ghcr.io/stonybrooknlp/appworld:latest
           command: ["/opt/venv/bin/python"]
-          args: ["/app/appworld_service.py", "--root", "/appworld", "--task-map", "/config/session-task-map.json", "--port", "8090"]
+          args:
+            - /app/appworld_service.py
+            - --root
+            - /appworld
+            - --task-map
+            - /config/session-task-map.json
+            - --port
+            - "8090"
           ports:
             - name: http
               containerPort: 8090
@@ -37,6 +54,9 @@ spec:
             initialDelaySeconds: 20
             periodSeconds: 15
             timeoutSeconds: 3
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
           volumeMounts:
             - name: source
               mountPath: /app/appworld_service.py
@@ -50,25 +70,27 @@ spec:
       volumes:
         - name: source
           configMap:
-            name: trace-replay-appworld-backend-src
+            name: ${PREFIX}-appworld-backend-src
         - name: appworld-data
           persistentVolumeClaim:
-            claimName: trace-replay-appworld-data
+            claimName: ${CLAIM_APPWORLD_DATA}
         - name: task-map
           secret:
-            secretName: trace-replay-appworld-task-map
+            secretName: ${PREFIX}-appworld-task-map
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: trace-replay-appworld-backend
+  name: ${PREFIX}-appworld-backend
+  namespace: ${NAMESPACE}
   labels:
+    app: ${PREFIX}-appworld-backend
     managed-by: trace-replay-experiment
     component: workload-backend
     workload: personal_assistant
 spec:
   selector:
-    app: trace-replay-appworld-backend
+    app: ${PREFIX}-appworld-backend
   ports:
     - name: http
       port: 8090

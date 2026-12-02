@@ -1,0 +1,229 @@
+// The full profile: every field this tool accepts, one comment each.
+//
+// Copy it, then run it:
+//     cp config/run-profile.template.json config/run-profiles/my-run.json
+//     python3 scripts/run.py my-run
+//
+// Omitted fields fall back to the default named in their comment. The three
+// fleet modes are mutually exclusive, so the two you are not using are
+// commented out below; JSON here allows // and /* */ comments.
+{
+  // Schema of this document; the loader rejects any other value.
+  "schema": "trace-replay/profile/v2",
+  // Free text for the human reading the file; never sent to the cluster.
+  "description": "What this run is for.",
+
+  // ---------------------------------------------------------------------------
+  // Where the cluster is and what it may be used for.
+  // ---------------------------------------------------------------------------
+  "cluster": {
+    // Path to the kubeconfig; null means "use an exported KUBECONFIG".
+    "kubeconfig": null,
+    // Nodes the fleet may land on, round-robin in this order (one node under strict ownership).
+    "nodes": ["node-a"],
+    // Namespace that holds the agents, the mock, the trace Jobs and the run's shared claim.
+    "namespace": "acme-agents",
+    // Namespace for run-scoped objects; defaults to `namespace`.
+    "system_namespace": "acme-agents",
+    // Kueue admission for the trace Jobs; omit the object to use the controller defaults.
+    "kueue": { "namespace": "acme-kueue", "webhook_service": "kueue-webhook-service" },
+    // Jaeger endpoint for trace collection; null means none.
+    "jaeger": null
+  },
+
+  // ---------------------------------------------------------------------------
+  // The sandbox gateway the agents talk to.
+  // ---------------------------------------------------------------------------
+  "openshell": {
+    // Namespace where the OpenShell control plane runs.
+    "namespace": "acme-openshell",
+    // gRPC endpoint of the gateway, in-cluster service DNS.
+    "gateway_endpoint": "https://acme-openshell.acme-openshell.svc.cluster.local:8080",
+    // Registry name the agent uses to identify this gateway.
+    "gateway_name": "acme-openshell",
+    // Secret holding the gateway's client TLS material.
+    "client_secret": "openshell-client-tls",
+    // Namespace of that secret, when it is not the agent namespace.
+    "client_secret_namespace": "acme-openshell",
+    // Optional Secret holding oidc_token.json for gateway templates requiring OIDC.
+    // "oidc_secret": "acme-openshell-oidc",
+    // "oidc_secret_namespace": "acme-agents",
+    // OpenShell CLI version installed inside the agent container.
+    "cli_version": "0.1.3"
+  },
+
+  // Container image for agents under test; unused when the fleet is adopted, not deployed.
+  "agent_image": "quay.io/acme/agent@sha256:...",
+
+  // ---------------------------------------------------------------------------
+  // What this tool may create, change, or delete.
+  // ---------------------------------------------------------------------------
+  "ownership": {
+    // Every owned object is named `<prefix>-...`; the run hash is appended to it.
+    "prefix": "acme",
+    // true: refuse any write outside the owned namespaces and prefix.
+    "strict": true,
+    // Namespaces the run is allowed to touch.
+    "namespaces": ["acme-agents", "acme-openshell"],
+    // The gateway namespace may sit outside the prefix; defaults to the openshell namespace.
+    "external_sandbox_namespace": "acme-openshell"
+  },
+
+  // ---------------------------------------------------------------------------
+  // Where agent workspaces live.
+  // ---------------------------------------------------------------------------
+  "storage": {
+    // Storage class for workspace claims; empty means the cluster default.
+    "class": "rook-cephfs-fast",
+    // ReadWriteMany shares one claim across agents; ReadWriteOnce needs one claim per node.
+    "access_mode": "ReadWriteMany",
+    // Name an existing claim instead of creating one; null means create or derive it.
+    "workspace_pvc": null,
+    // true: reuse a shared run-scoped claim when it exists.
+    "allow_shared_pvc": true
+  },
+
+  // Where the simulated model endpoint runs.
+  "mock": {
+    // shared: one mock for the run; sidecar: one per agent pod; per_agent: one per agent.
+    "topology": "shared",
+    // Optional model timing overrides, in milliseconds; provide both or leave both null.
+    "ttft_ms": null,
+    "itl_ms": null
+  },
+
+  // ---------------------------------------------------------------------------
+  // The experiment itself.
+  // ---------------------------------------------------------------------------
+  "run": {
+    // Replay corpus the traces and their tool calls are read from.
+    "corpus": "data/replay.json",
+    // Traces per workload (swe, pa, research, cust), one trace per agent slot:
+    // this map is also the split across agents.
+    "traces": { "swe": 1, "pa": 1, "research": 1, "cust": 1 },
+    // Alternative to `traces`: hand-picked session ids; the workload split is read
+    // from the corpus. Mutually exclusive with `traces`.
+    // "sessions": ["ebba346cd20a_23093e5d"],
+    // Run directory: holds the plan, results and analysis; also the fleet's identity
+    // when `fleet.reuse` is true. Omit for results/run-<timestamp>.
+    "out": "results/my-run",
+    // Prewarmed sandbox slots; null means the agent count, 0 disables the pool.
+    "warm_pool": null,
+    // execute: run it; plan: validate, write the deployment plan, stop before touching the cluster.
+    "mode": "plan",
+    // true: live status panel; false: plain event lines (always plain when redirected).
+    "live": true
+  },
+
+  // ---------------------------------------------------------------------------
+  // Where the agents come from: exactly one of deploy / agents / discover.
+  // ---------------------------------------------------------------------------
+  "fleet": {
+    // deploy: this run creates the agents.
+    // agents: you point at agents that already run (see the commented block below).
+    // discover: the tool finds running agents by namespace, prefix or labels.
+    "mode": "deploy",
+    // deploy only: true continues the fleet recorded in run.out instead of creating one.
+    "reuse": false,
+    // On reuse: true rolls the existing agents to refresh their mock configuration.
+    "reconcile_agents": true,
+    // On reuse: true re-applies the workload backends even after traces were measured.
+    "repair_backends": false
+
+    /*
+    // ---- fleet.mode: "agents" -------------------------------------------------
+    // Each entry is keyed on its endpoint. `endpoint` + `name` is the whole
+    // requirement; every other field is optional and unlocks a capability.
+    "mode": "agents",
+    "agents": [
+      {
+        // Label for this agent in results, events and the manifest.
+        "name": "their-agent",
+        // Where the driver sends requests; the identity of the agent.
+        // Optional: bearer token, when the gateway answers 401 without one.
+        "token_env": "BENCHMARK_AGENT_TOKEN",
+        // Optional: force the model name instead of taking what the probe serves.
+        "model": "openclaw/perf_agent",
+        // Optional: force a wrapper: openclaw (/v1/responses) or
+        // openai-compatible (/v1/chat/completions).
+        "harness": "openclaw",
+        // Optional: the Deployment, which is what allows a restart or a model rebind.
+        "deployment": "their-agent",
+        // Optional: the Service in front of it; defaults to the deployment name.
+        "service": "their-agent",
+        // Optional: the agent port; defaults to 18790.
+        "port": 18790,
+        // Optional: the sandbox workspace.  Before the queue starts, the run checks
+        // it against the trace it will receive (SWE: task image + base commit) and
+        // refuses with that reason instead of failing inside a trace Job.
+        "workspace": "acme-abc-1",
+        // Optional: pod label selecting the agent; defaults to app=<deployment>.
+        "pod_selector": "app=their-agent",
+        // Optional: container inside the pod; defaults to "gateway".
+        "container": "gateway",
+        // Optional: Jaeger service name for its traces; defaults to openclaw-gateway-shell.
+        "jaeger_service": "openclaw-gateway-shell",
+        // Optional: none (measure its current model; the default), forbid (refuse
+        // unless it already points at this run's mock), restore (rewire it and put
+        // it back), keep (rewire it and leave it). restore/keep need model_endpoint.
+        "rebind": "none",
+        // Optional: where its model base URL lives, required by restore/keep.
+        "model_endpoint": {
+          // ConfigMap that holds the agent's live configuration.
+          "configmap": "their-agent-config",
+          // Key inside that ConfigMap.
+          "key": "openclaw.json",
+          // JSON path to the base URL; `*` walks a list/map of providers.
+          "path": "models.providers.*.baseUrl",
+          // File inside the container that carries the same JSON.
+          "live_file": "/home/node/.openclaw/openclaw.json"
+        }
+      }
+    ]
+    // ---- end fleet.mode: "agents" ----
+    */
+
+    /*
+    // ---- fleet.mode: "discover" -----------------------------------------------
+    // Find the agents instead of describing them. Read-only until the run starts.
+    "mode": "discover",
+    // Where to look and what to do with what is found.
+    "discover": {
+      // Namespace to search; defaults to cluster.namespace.
+      "namespace": "acme-agents",
+      // Keep Deployments whose name starts with this; null means any name.
+      "name_prefix": "hermes-",
+      // Keep Deployments matching this selector; null means any labels.
+      "label_selector": "app=hermes-gateway",
+      // Stop after this many agents; null means every match.
+      "limit": 4,
+      // true: reach each agent through a port-forward and identify it with one tiny request.
+      "probe": true,
+      // null (or "auto"): take the wrapper the probe names; or force openclaw /
+      // openai-compatible.
+      "harness": null,
+      // null: the wrapper's default model if served, else the first one listed.
+      "model": null,
+      // null: read the token from the agent's own openclaw.json ConfigMap.
+      "token": null,
+      // none: measure the agent on its current model wiring; restore needs a
+      // model_endpoint, which discovery resolves from the mounted ConfigMap
+      // when the wrapper's config is readable.
+      "rebind": "none"
+    },
+    // Optional: the agents to benchmark by name. Anything else discovery finds
+    // is reported on the console with the exact fields to paste here, and is
+    // not measured.
+    "agents": [ { "deployment": "example-agent", "model": "openclaw/perf_agent" } ]
+    // ---- end fleet.mode: "discover" ----
+    */
+  },
+
+  // ---------------------------------------------------------------------------
+  // Escape hatch: raw controller flags, when the profile has no field for one.
+  // ---------------------------------------------------------------------------
+  "arguments": {
+    // Example: let the controller use more API workers.
+    // "--cluster-api-workers": 8
+  }
+}

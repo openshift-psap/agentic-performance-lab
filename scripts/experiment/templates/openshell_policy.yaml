@@ -1,0 +1,25 @@
+version: 1
+filesystem_policy:
+  include_workdir: true
+  read_only:
+    - /usr
+    - /lib
+    - /etc
+    - /app
+    - /opt/miniconda3
+    - /opt/miniconda
+    - /opt/conda
+    - /opt/venv
+    - /venv
+    - /var/log
+    - /proc
+    - /dev/urandom
+  read_write:
+    - /tmp
+    - /dev/null
+    - /sandbox/.openshell/workspace
+    - /sandbox/openclaw
+landlock:
+  compatibility: best_effort
+network_policies:
+{{network_policies}}

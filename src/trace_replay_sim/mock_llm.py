@@ -1,27 +1,4 @@
-"""Stdlib OpenAI-compatible mock LLM that deterministically replays recorded turns.
 
-Design goals (rewritten from scratch):
-
-* **Controlled model time, not fitted.** Per-turn model time is a deterministic
-  function of a *named profile* and the turn's recorded ``output_tokens``:
-  ``model_ms = TTFT + max(0, output_tokens - 1) * ITL`` with BOTH TTFT and ITL
-  taken from the profile. The recorded ``duration_ms`` is E2E wall-clock (tool +
-  network + think time), NOT decode, so it is kept only as a sanity reference and
-  never used to derive timing.
-
-* **Skew-free per-turn edges.** Each request records ``t_recv`` / ``t_first_emit``
-  / ``t_end_emit`` on a single monotonic clock. Downstream, the inter-turn gap
-  ``G[i] = t_recv[i+1] - t_end_emit[i]`` (same clock, same process) is the
-  authoritative skew-free bound on OpenClaw+OpenShell overhead between model calls.
-
-* **Redundant, self-validating correlation.** Every edge record carries four
-  independent keys so the analyzer can join on the strongest present and
-  cross-check the rest: ``(trace_id, parent_span_id)`` from the incoming
-  ``traceparent`` (authoritative Jaeger join to OpenClaw's ``model.call`` span),
-  ``session_id`` (grouping), a mock per-session monotonic ``turn_seq`` (single-clock
-  ordering that holds even with zero spans), and a global ``request_seq`` +
-  monotonic ``t_recv_ns`` (ultimate ordering / retry-dedup fallback).
-"""
 
 from __future__ import annotations
 
@@ -57,22 +34,6 @@ DELAY_PROFILES: dict[str, tuple[float, float]] = {
 
 DEFAULT_PROFILE = "rhaiis"
 
-# --------------------------------------------------------------------------- #
-# Prefill scaling (prefix-cache aware).  A real LLM prefills the assembled       #
-# prompt before it emits the first token, so TTFT grows with context size.       #
-# But with prefix/KV caching, only the NEW tokens the gateway appended this turn  #
-# are actually prefilled -- the shared prefix from earlier turns is a cache hit.  #
-# So within a session: turn 0 prefills the WHOLE context cold (heavy TTFT), and   #
-# later turns prefill only the per-turn DELTA (cheap).  This reconciles the       #
-# baseline: the 51ms->804ms TTFT jump (110->7862 prompt tokens) is the cold       #
-# turn-0 prefill; warm turns collapse back toward the profile TTFT.               #
-# Calibrated to the 8xA100 Qwen3-8B HumanEval baseline (GuideLLM, C=1, P50):     #
-#   vLLM     117 tok -> 51.3 ms TTFT                                             #
-#   OpenClaw 7862 tok -> 804.5 ms TTFT                                           #
-#   => prefill ~0.0972 ms/token, base ~40 ms.  The profile TTFT is the value at #
-#   PREFILL_REF_TOKENS, so we add prefill only for the uncached (new) context.   #
-# NOTE: the /no_think baseline's TTFT is prefill + shell gateway overhead, NOT   #
-# reasoning (its <think> blocks are empty -- all layers ran "/no_think").         #
 PREFILL_PER_TOKEN_MS = float(os.environ.get("MOCK_PREFILL_PER_TOKEN_MS", "0.0972"))
 PREFILL_REF_TOKENS = int(os.environ.get("MOCK_PREFILL_REF_TOKENS", "117"))
 
@@ -117,30 +78,6 @@ def prefill_ttft_ms(base_ttft_ms: float, new_tokens: int | None) -> float:
     return base_ttft_ms + PREFILL_PER_TOKEN_MS * max(0, int(new_tokens))
 
 
-# --------------------------------------------------------------------------- #
-# Reasoning preamble (REALISTIC "thinking ON" mode).  A reasoning model (Qwen3) #
-# emits a <think>...</think> block BEFORE any visible content.  OpenClaw's       #
-# tool-call detection pipeline classifies every streamed chunk                   #
-# (Text/ToolCall/ThinkingContent) and BUFFERS the reasoning block before         #
-# releasing the first CLIENT-visible token -- verified live: enabling reasoning   #
-# on the real openclaw-shell gateway delayed first-visible token by +1782ms and  #
-# swallowed the reasoning content.  The mock reproduces this by streaming N       #
-# reasoning tokens FIRST (paced at the profile ITL) so OpenClaw does the real     #
-# buffering work; nothing is hardcoded.                                          #
-#                                                                                #
-# IMPORTANT: this is NOT what the 8xA100 baseline measured.  That benchmark ran  #
-# "/no_think" on ALL layers (vLLM/openclaw/shell) -- its <think> blocks are       #
-# empty, so its 895ms "Response Processing" is prefill + shell overhead, not     #
-# reasoning.  Reasoning models the PRODUCTION case the /no_think baseline         #
-# deliberately excluded; it is an explicit, DOCUMENTED workload parameter, not a  #
-# fit to any baseline number.  The count has no GPU-measured ground truth here,   #
-# so treat it as a swept assumption.                                             #
-#                                                                                #
-# The reasoning count is carved OUT of the turn's recorded output_tokens (total  #
-# decode is unchanged) -- it only moves where the first VISIBLE token lands.     #
-# Resolution per turn: the turn's own "reasoning_tokens" field, else             #
-# MOCK_REASONING_TOKENS (fixed count), else MOCK_REASONING_FRACTION *            #
-# output_tokens.  Default 0 -> off (honest no-reasoning stream).                 #
 REASONING_TOKENS_ENV = os.environ.get("MOCK_REASONING_TOKENS")      # fixed count, optional
 REASONING_FRACTION = float(os.environ.get("MOCK_REASONING_FRACTION", "0"))
 # "think_tags": <think>..</think> inside content deltas (raw model; OpenClaw parses the tags).
@@ -527,6 +464,9 @@ class ReplayIndex:
         # back to session_id so single-session sequential replay still advances.
         blob = json.dumps(payload, ensure_ascii=False)
         counter_key = trace_id or session_id
+        run_matches = list(re.finditer(r"REPLAY_RUN_KEY=([0-9a-fA-F]{32})", blob))
+        run_key = run_matches[-1].group(1).lower() if run_matches else ""
+        prefill_key = run_key or counter_key
         # A client boundary is explicit and only applies to the first model
         # request in that OpenClaw request trace. Subsequent model calls share
         # the trace id and advance naturally after real tool results.
@@ -554,7 +494,7 @@ class ReplayIndex:
         # the second warmup response is terminal and the measured trace starts
         # only after this lifecycle has completed.
         if "REPLAY_WARMUP=1" in last_user_text(payload):
-            warmup_key = trace_id or session_id
+            warmup_key = prefill_key
             with self.lock:
                 first_warmup = warmup_key not in self._warmup_done
                 if first_warmup:
@@ -568,13 +508,15 @@ class ReplayIndex:
                         "arguments": {"command": "true"},
                         "mapped_command": ["true"],
                     }],
-                    "prefill_key": trace_id or session_id, "input_tokens": 1, "output_tokens": 1,
+                    "prefill_key": prefill_key, "replay_run_key": run_key,
+                    "input_tokens": 1, "output_tokens": 1,
                     "reasoning_tokens": 0, "duration_ms": 0.0, "finish_reason": "tool_calls",
                     "miss": False, "phantom": False, "exhausted": False, "warmup": True,
                 }
             return {
                 "session_id": session_id, "turn_seq": -1, "content": "warmup", "tool_calls": [],
-                "prefill_key": trace_id or session_id, "input_tokens": 1, "output_tokens": 1,
+                "prefill_key": prefill_key, "replay_run_key": run_key,
+                "input_tokens": 1, "output_tokens": 1,
                 "reasoning_tokens": 0, "duration_ms": 0.0, "finish_reason": "stop",
                 "miss": False, "phantom": False, "exhausted": False, "warmup": True,
             }
@@ -587,6 +529,7 @@ class ReplayIndex:
                 "output_tokens": int(session.get("output_tokens_first") or max(1, len(content) // 4)),
                 "duration_ms": float(session.get("first_llm_duration_ms") or 0.0),
                 "finish_reason": "stop", "miss": False, "phantom": False, "exhausted": False,
+                "prefill_key": prefill_key, "replay_run_key": run_key,
             }
 
         turns = session.get("turns") or []
@@ -596,6 +539,7 @@ class ReplayIndex:
                 "session_id": session_id, "turn_seq": turn_seq, "content": "done", "tool_calls": [],
                 "input_tokens": 0, "output_tokens": 1, "duration_ms": 0.0,
                 "finish_reason": "stop", "miss": False, "phantom": False, "exhausted": True,
+                "prefill_key": prefill_key, "replay_run_key": run_key,
             }
 
         turn = turns[turn_seq]
@@ -613,7 +557,7 @@ class ReplayIndex:
             return {
                 "session_id": session_id, "turn_seq": turn_seq,
                 "content": content or "ok", "tool_calls": [],
-                "prefill_key": counter_key,
+                "prefill_key": prefill_key, "replay_run_key": run_key,
                 "input_tokens": int(turn.get("input_tokens") or 0),
                 "output_tokens": max(1, int(turn.get("output_tokens") or 0)),
                 "reasoning_tokens": 0, "duration_ms": 0.0,
@@ -629,7 +573,7 @@ class ReplayIndex:
             "session_id": session_id, "turn_seq": turn_seq, "content": content, "tool_calls": tool_calls,
             # Per-run key (== turn-counter key): a fresh trace/rep resets the prefix
             # cache so each rep's turn 0 is a genuine cold prefill, not a cache hit.
-            "prefill_key": counter_key,
+            "prefill_key": prefill_key, "replay_run_key": run_key,
             "input_tokens": int(turn.get("input_tokens") or 0),
             "output_tokens": int(turn.get("output_tokens") or (0 if phantom else max(1, len(content) // 4))),
             "reasoning_tokens": turn.get("reasoning_tokens"),
@@ -663,9 +607,15 @@ class ReplayIndex:
 # Tool-call encoding.                                                          #
 # --------------------------------------------------------------------------- #
 
-def _sandbox_exec_args(mapped_command: list[Any] | None) -> str:
+def _sandbox_exec_args(
+    mapped_command: list[Any] | None, trace_id: str = "", run_key: str = "",
+) -> str:
     """Encode the trace's replay command for OpenClaw's owned ``exec`` tool."""
     command = shlex.join([str(part) for part in (mapped_command or ["echo", "ok"])])
+    if re.fullmatch(r"[0-9a-fA-F]{32}", trace_id):
+        command = f"TRACE_REPLAY_TRACE_ID={trace_id.lower()} {command}"
+    if re.fullmatch(r"[0-9a-fA-F]{32}", run_key):
+        command = f"TRACE_REPLAY_RUN_KEY={run_key.lower()} {command}"
     return json.dumps({"command": command})
 
 
@@ -735,7 +685,9 @@ def reasoning_stream(n_tokens: int) -> list[str]:
     return [_REASONING_FILLER[i % len(_REASONING_FILLER)] for i in range(n_tokens)]
 
 
-def openai_tool_calls(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def openai_tool_calls(
+    raw: list[dict[str, Any]], *, trace_id: str = "", run_key: str = "",
+) -> list[dict[str, Any]]:
     encoded = []
     to_sandbox = os.environ.get("MAP_TOOLS_TO_SANDBOX", "") == "1"
     for index, item in enumerate(raw):
@@ -743,7 +695,10 @@ def openai_tool_calls(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
         name = item.get("name") or "true"
         if to_sandbox:
             name = "exec"
-            arguments = _sandbox_exec_args(item.get("mapped_command"))
+            if item.get("swe_original_command"):
+                arguments = json.dumps({"command": str(item["swe_original_command"])})
+            else:
+                arguments = _sandbox_exec_args(item.get("mapped_command"), trace_id, run_key)
         elif not isinstance(arguments, str):
             arguments = json.dumps(arguments)
         encoded.append({
@@ -837,13 +792,16 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             return
 
         # -- io helpers -------------------------------------------------------
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self) -> tuple[dict[str, Any], int, int]:
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b"{}"
+            t_body_read_ns = time.perf_counter_ns()
+            t_body_read_wall_ns = time.time_ns()
             with index.lock:
                 index.stats["requests"] += 1
                 index.stats["bytes_in"] += len(raw)
-            return json.loads(raw.decode("utf-8")) if raw else {}
+            return (json.loads(raw.decode("utf-8")) if raw else {},
+                    t_body_read_ns, t_body_read_wall_ns)
 
         def _send(self, code: int, payload: dict[str, Any] | None) -> None:
             body = b"" if payload is None else json.dumps(payload).encode("utf-8")
@@ -859,9 +817,14 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             self.wfile.flush()
 
         # -- streaming response with edge recording ---------------------------
-        def _sse(self, replay: dict[str, Any], model: str, traceparent: str, t_recv_ns: int, t_recv_wall_ns: int, payload: dict[str, Any]) -> None:
+        def _sse(self, replay: dict[str, Any], model: str, traceparent: str, t_recv_ns: int, t_recv_wall_ns: int, payload: dict[str, Any], t_body_read_ns: int, t_body_read_wall_ns: int) -> None:
             content = _assistant_content(replay)
-            tool_calls_raw = openai_tool_calls(replay.get("tool_calls") or [])
+            parsed_parent = parse_traceparent(traceparent)
+            tool_calls_raw = openai_tool_calls(
+                replay.get("tool_calls") or [],
+                trace_id=parsed_parent[0] if parsed_parent else "",
+                run_key=str(replay.get("replay_run_key") or ""),
+            )
             if os.environ.get("SINGLE_TURN_MODE", "") == "1":
                 tool_calls_raw = []
                 if not content:
@@ -888,12 +851,20 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             # the calibrated timing profile with explicit per-request values.
             # This enables controlled stress experiments (e.g., near-instant
             # model responses to measure the infrastructure ceiling).
+            simulated_override = (
+                os.environ.get("SIMULATED_TIMING_OVERRIDE") == "1"
+                or "SIMULATED_TTFT_MS" in os.environ
+                or "SIMULATED_ITL_MS" in os.environ
+            )
             _sim_ttft_ms = float(os.environ.get("SIMULATED_TTFT_MS", "0") or 0)
             _sim_itl_ms = float(os.environ.get("SIMULATED_ITL_MS", "0") or 0)
-            if _sim_ttft_ms > 0 or _sim_itl_ms > 0:
+            if simulated_override and timing != "instant" and not replay.get("phantom"):
+                if _sim_ttft_ms < 0 or _sim_itl_ms < 0:
+                    raise ValueError("simulated TTFT and ITL must be non-negative")
                 ttft_s = _sim_ttft_ms / 1000.0
                 itl_s = _sim_itl_ms / 1000.0
-                decode_s = itl_s * output_tokens
+                decode_s = itl_s * max(0, output_tokens - 1)
+                new_ctx_tokens = 0  # simulated timing does not apply calibrated prefill
                 profile = "simulated"
             decode_budget = [decode_s]
             first_visible_emit_ns = 0
@@ -929,6 +900,8 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             # header(s), then the arguments as ~4-char fragments; any leftover token
             # budget is filled with word-like filler so no delta is empty.
             first = [True]
+            emitted_chunks = [0]
+            stream_interval_s = itl_s
 
             def emit(delta: dict[str, Any]) -> None:
                 nonlocal first_visible_emit_ns, first_tool_emit_ns, reasoning_phase
@@ -938,9 +911,10 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 if first_tool_emit_ns == 0 and delta.get("tool_calls"):
                     first_tool_emit_ns = now_ns
                 if not first[0]:
-                    take_decode(itl_s)
+                    take_decode(stream_interval_s)
                 delta = {"role": "assistant", **delta} if first[0] else delta
                 first[0] = False
+                emitted_chunks[0] += 1
                 self._write_sse({
                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
@@ -980,6 +954,12 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                     n = max(1, -(-len(args) // 4))  # ceil(len/4)
                     arg_frags.append(_even_chunks(args, n) or [args])
                 total_arg_frags = sum(len(f) for f in arg_frags)
+                # The mapped local command can require more SSE fragments than
+                # the recorded model's output-token count. Spread the same
+                # configured decode budget over *all* fragments instead of
+                # pacing the first tokens and bursting the rest at zero delay.
+                total_fragments = max(output_tokens, headers + total_arg_frags)
+                stream_interval_s = decode_s / max(1, total_fragments - 1)
                 # Reasoning preamble first (buffered/classified by OpenClaw), then
                 # visible content fills the rest so total deltas track output_tokens.
                 budget = max(0, output_tokens - headers - total_arg_frags)
@@ -1018,6 +998,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             self._record_and_span(
                 replay, traceparent, payload, mode="stream",
                 t_recv_ns=t_recv_ns, t_recv_wall_ns=t_recv_wall_ns,
+                t_body_read_ns=t_body_read_ns, t_body_read_wall_ns=t_body_read_wall_ns,
                 t_first_emit_ns=t_first_emit_ns, t_end_emit_ns=t_end_emit_ns,
                 ttft_s=ttft_s, itl_s=itl_s, decode_s=decode_s, profile=profile,
                 output_tokens=output_tokens, input_tokens=input_tokens,
@@ -1026,6 +1007,8 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 prefill_new_tokens=new_ctx_tokens, response_tail_ms=response_tail_ms,
                 first_visible_emit_ns=first_visible_emit_ns or t_first_emit_ns,
                 first_tool_emit_ns=first_tool_emit_ns or t_end_emit_ns,
+                streamed_chunks=emitted_chunks[0],
+                stream_chunk_interval_s=stream_interval_s,
             )
             if response_tail_ms > 0:
                 time.sleep(response_tail_ms / 1000.0)
@@ -1034,10 +1017,12 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
 
         # -- edge record + OTLP spans ----------------------------------------
         def _record_and_span(self, replay, traceparent, payload, *, mode, t_recv_ns, t_recv_wall_ns,
+                             t_body_read_ns, t_body_read_wall_ns,
                              t_first_emit_ns, t_end_emit_ns, ttft_s, itl_s, decode_s, profile,
                              output_tokens, input_tokens, recorded_ms, finish_reason, n_tool_calls,
                               reasoning_tokens=0, prefill_new_tokens=0, response_tail_ms=0.0,
-                              first_visible_emit_ns=0, first_tool_emit_ns=0) -> None:
+                              first_visible_emit_ns=0, first_tool_emit_ns=0,
+                              streamed_chunks=0, stream_chunk_interval_s=0.0) -> None:
             tp = parse_traceparent(traceparent)
             trace_id, parent_span_id = (tp if tp else ("", ""))
             stats = prompt_stats(assembled_prompt_text(payload))
@@ -1051,21 +1036,26 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 "request_seq": next_request_seq(),
                 # single-clock edge timestamps (monotonic ns) + wall anchor
                 "t_recv_ns": t_recv_ns,
+                "t_body_read_ns": t_body_read_ns,
                 "t_first_emit_ns": t_first_emit_ns,
                 "t_first_visible_emit_ns": first_visible_emit_ns or t_first_emit_ns,
                 "t_first_tool_emit_ns": first_tool_emit_ns or t_end_emit_ns,
                 "t_end_emit_ns": t_end_emit_ns,
                 "t_recv_wall_ns": t_recv_wall_ns,
+                "t_body_read_wall_ns": t_body_read_wall_ns,
                 "t_first_emit_wall_ns": t_recv_wall_ns + (t_first_emit_ns - t_recv_ns),
                 "t_first_visible_emit_wall_ns": t_recv_wall_ns + ((first_visible_emit_ns or t_first_emit_ns) - t_recv_ns),
                 "t_first_tool_emit_wall_ns": t_recv_wall_ns + ((first_tool_emit_ns or t_end_emit_ns) - t_recv_ns),
                 "t_end_emit_wall_ns": t_recv_wall_ns + (t_end_emit_ns - t_recv_ns),
                 # measured durations (derived from the single clock)
-                "ttft_measured_ms": round((t_first_emit_ns - t_recv_ns) / 1e6, 3),
+                "request_body_read_ms": round((t_body_read_ns - t_recv_ns) / 1e6, 3),
+                "ttft_measured_ms": round((t_first_emit_ns - t_body_read_ns) / 1e6, 3),
                 "decode_measured_ms": round((t_end_emit_ns - t_first_emit_ns) / 1e6, 3),
                 # controlled inputs
                 "ttft_set_ms": round(ttft_s * 1000, 3),
                 "itl_set_ms": round(itl_s * 1000, 3),
+                "streamed_chunks": streamed_chunks,
+                "stream_chunk_interval_ms": round(stream_chunk_interval_s * 1000, 6),
                 "decode_set_ms": round(decode_s * 1000, 3),
                 # Reasoning preamble buffered by the gateway BEFORE the first visible
                 # token (the baseline's "Response Processing" cost). Carved from the
@@ -1098,7 +1088,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             recorder.emit(record)
 
             if trace_id and parent_span_id:
-                _export_span(trace_id, parent_span_id, "mock-llm.turn", t_recv_ns, t_end_emit_ns, {
+                _export_span(trace_id, parent_span_id, "mock-llm.turn", record["t_recv_wall_ns"], record["t_end_emit_wall_ns"], {
                     "mock.session_id": str(replay.get("session_id")),
                     "mock.turn_seq": int(replay.get("turn_seq") or 0),
                     "mock.output_tokens": output_tokens,
@@ -1114,7 +1104,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                     "mock.phantom": bool(replay.get("phantom")),
                 })
                 _export_span(trace_id, parent_span_id, "mock-llm.first_content",
-                             t_first_emit_ns, t_first_emit_ns + 1_000_000,
+                             record["t_first_emit_wall_ns"], record["t_first_emit_wall_ns"] + 1_000_000,
                              {"mock.ttft_measured_ms": record["ttft_measured_ms"]})
 
         # -- routing ----------------------------------------------------------
@@ -1151,18 +1141,24 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 index.reset()
                 self._send(200, {"ok": True})
                 return
+            if path not in {"/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses"}:
+                self._send(404, {"error": f"no handler for {path}"})
+                return
 
             t_recv_ns = time.perf_counter_ns()
             t_recv_wall_ns = time.time_ns()
             traceparent = self.headers.get("traceparent", "")
-            payload = self._read_json()
+            # The body-read timestamp is taken before JSON parsing, at the
+            # requested boundary: complete request bytes at the endpoint.
+            payload, t_body_read_ns, t_body_read_wall_ns = self._read_json()
             _tp = parse_traceparent(traceparent)
             replay = index.resolve(payload, mode=mode, trace_id=(_tp[0] if _tp else None))
             model = str(payload.get("model") or "replay")
 
             if path in {"/v1/chat/completions", "/chat/completions"}:
                 if payload.get("stream"):
-                    self._sse(replay, model, traceparent, t_recv_ns, t_recv_wall_ns, payload)
+                    self._sse(replay, model, traceparent, t_recv_ns, t_recv_wall_ns,
+                              payload, t_body_read_ns, t_body_read_wall_ns)
                     return
                 body = chat_completion(replay, model)
                 self._send(200, body)
@@ -1170,6 +1166,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 self._record_and_span(
                     replay, traceparent, payload, mode="unary",
                     t_recv_ns=t_recv_ns, t_recv_wall_ns=t_recv_wall_ns,
+                    t_body_read_ns=t_body_read_ns, t_body_read_wall_ns=t_body_read_wall_ns,
                     t_first_emit_ns=t_end_ns, t_end_emit_ns=t_end_ns,
                     ttft_s=0.0, itl_s=0.0, decode_s=0.0, profile="unary",
                     output_tokens=int(replay.get("output_tokens") or 0),
@@ -1185,6 +1182,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 self._record_and_span(
                     replay, traceparent, payload, mode="unary",
                     t_recv_ns=t_recv_ns, t_recv_wall_ns=t_recv_wall_ns,
+                    t_body_read_ns=t_body_read_ns, t_body_read_wall_ns=t_body_read_wall_ns,
                     t_first_emit_ns=t_end_ns, t_end_emit_ns=t_end_ns,
                     ttft_s=0.0, itl_s=0.0, decode_s=0.0, profile="unary",
                     output_tokens=int(replay.get("output_tokens") or 0),
@@ -1194,8 +1192,6 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                     n_tool_calls=len(replay.get("tool_calls") or []),
                 )
                 return
-            self._send(404, {"error": f"no handler for {path}"})
-
     return Handler
 
 

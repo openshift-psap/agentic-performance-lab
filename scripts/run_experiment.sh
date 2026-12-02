@@ -44,6 +44,7 @@ REUSE_EXISTING_AGENT_PREFIX=""
 REUSE_EXISTING_WORKSPACE_PREFIX=""
 RESUME_EXISTING_RUN=0
 RESUME_PREFERRED_NODE=""
+ATTACH_AGENT=""
 DEPLOYMENT_ONLY=0
 ALLOW_CROSS_NODE=0
 RETRIES=0
@@ -101,6 +102,7 @@ while (($#)); do
     --reuse-existing-workspace-prefix) REUSE_EXISTING_WORKSPACE_PREFIX="$2"; shift 2 ;;
     --resume-existing-run) RESUME_EXISTING_RUN=1; shift ;;
     --resume-preferred-node) RESUME_PREFERRED_NODE="$2"; shift 2 ;;
+    --attach-agent) ATTACH_AGENT="$2"; shift 2 ;;
     --deployment-only) DEPLOYMENT_ONLY=1; shift ;;
     --allow-cross-node) ALLOW_CROSS_NODE=1; shift ;;
     --execution-workers) EXECUTION_WORKERS="$2"; shift 2 ;;
@@ -126,9 +128,11 @@ else
   [ -f "$CORPUS" ] || die "corpus not found: $CORPUS"
   [[ "$MODE" == plan || "$MODE" == execute ]] || die "choose exactly one of --plan or --execute"
 fi
-[[ "$AGENTS" =~ ^([1-9]|[1-9][0-9]|100)$ ]] || die "--agents must be 1..100"
-[[ "$WARM_POOL_SIZE" =~ ^[0-9]+$ ]] || die "--warm-pool-size must be zero or positive"
-(( WARM_POOL_SIZE <= AGENTS )) || die "--warm-pool-size cannot exceed --agents"
+if [[ -z "$ATTACH_AGENT" ]]; then
+  [[ "$AGENTS" =~ ^([1-9]|[1-9][0-9]|100)$ ]] || die "--agents must be 1..100"
+  [[ "$WARM_POOL_SIZE" =~ ^[0-9]+$ ]] || die "--warm-pool-size must be zero or positive"
+  (( WARM_POOL_SIZE <= AGENTS )) || die "--warm-pool-size cannot exceed --agents"
+fi
 [[ "$TRACES_PER_WORKLOAD" =~ ^[1-9][0-9]*$ ]] || die "--traces-per-workload must be positive"
 if [[ -n "$MAX_TRACES" ]]; then
   [[ "$MAX_TRACES" =~ ^[1-9][0-9]*$ ]] || die "--max-traces must be positive"
@@ -160,7 +164,11 @@ LOG_FILE="$OUT/experiment-terminal.log"
 phase "OpenClaw/OpenShell experiment"
 phase "corpus=$CORPUS"
 phase "output=$OUT"
-phase "agents=$AGENTS traces_per_workload=$TRACES_PER_WORKLOAD node=$NODE nodes=${NODES:-$NODE} backends_only=$BACKENDS_ONLY"
+if [[ -n "$ATTACH_AGENT" ]]; then
+  phase "attach_agent=$ATTACH_AGENT traces_per_workload=$TRACES_PER_WORKLOAD node=$NODE nodes=${NODES:-$NODE} (no agent or sandbox will be deployed)"
+else
+  phase "agents=$AGENTS traces_per_workload=$TRACES_PER_WORKLOAD node=$NODE nodes=${NODES:-$NODE} backends_only=$BACKENDS_ONLY"
+fi
 phase "allow_cross_node=$ALLOW_CROSS_NODE"
 phase "namespace=$NAMESPACE system_namespace=$SYSTEM_NAMESPACE openshell_namespace=$OPENSHELL_NAMESPACE"
 
@@ -171,12 +179,16 @@ fi
 if [[ "$MODE" == plan ]]; then
   phase "PLAN: validating corpus and workload allocation"
   PLAN_ARGS=(
-    --corpus "$CORPUS" --out "$OUT" --agents "$AGENTS"
-    --warm-pool-size "$WARM_POOL_SIZE"
+    --corpus "$CORPUS" --out "$OUT"
     --traces-per-workload "$TRACES_PER_WORKLOAD" --trace-offset "$TRACE_OFFSET" --namespace "$NAMESPACE"
     --system-namespace "$SYSTEM_NAMESPACE" --openshell-namespace "$OPENSHELL_NAMESPACE"
     --node "$NODE" --kubeconfig "$KUBECONFIG_PATH" --retries "$RETRIES" --job-dispatch-interval "$JOB_DISPATCH_INTERVAL" --cluster-retry-timeout "$CLUSTER_RETRY_TIMEOUT" --cluster-retry-interval "$CLUSTER_RETRY_INTERVAL" --openshell-gateway-endpoint "$OPENSHELL_GATEWAY_ENDPOINT" --openshell-client-secret "$OPENSHELL_CLIENT_SECRET" --plan
   )
+  if [[ -n "$ATTACH_AGENT" ]]; then
+    PLAN_ARGS+=(--attach-agent "$ATTACH_AGENT")
+  else
+    PLAN_ARGS+=(--agents "$AGENTS" --warm-pool-size "$WARM_POOL_SIZE")
+  fi
   if [[ -n "$NODES" ]]; then PLAN_ARGS+=(--nodes "$NODES"); fi
   if [[ -n "$WORKSPACE_PVC" ]]; then PLAN_ARGS+=(--workspace-pvc "$WORKSPACE_PVC"); fi
   if [[ -n "$WORKSPACE_PVCS" ]]; then PLAN_ARGS+=(--workspace-pvcs "$WORKSPACE_PVCS"); fi
@@ -214,13 +226,16 @@ fi
 
 phase "EXECUTE: Python controller will perform cluster preflight"
 ARGS=(
-  --agents "$AGENTS"
-  --warm-pool-size "$WARM_POOL_SIZE"
   --traces-per-workload "$TRACES_PER_WORKLOAD" --trace-offset "$TRACE_OFFSET"
   --namespace "$NAMESPACE" --system-namespace "$SYSTEM_NAMESPACE"
   --openshell-namespace "$OPENSHELL_NAMESPACE" --openshell-gateway-endpoint "$OPENSHELL_GATEWAY_ENDPOINT" --openshell-client-secret "$OPENSHELL_CLIENT_SECRET" --node "$NODE"
   --kubeconfig "$KUBECONFIG_PATH" --retries "$RETRIES" --job-dispatch-interval "$JOB_DISPATCH_INTERVAL" --cluster-retry-timeout "$CLUSTER_RETRY_TIMEOUT" --cluster-retry-interval "$CLUSTER_RETRY_INTERVAL" --execute
 )
+if [[ -n "$ATTACH_AGENT" ]]; then
+  ARGS+=(--attach-agent "$ATTACH_AGENT")
+else
+  ARGS+=(--agents "$AGENTS" --warm-pool-size "$WARM_POOL_SIZE")
+fi
 if ((BACKENDS_ONLY)); then
   ARGS+=(--backends-only)
 else

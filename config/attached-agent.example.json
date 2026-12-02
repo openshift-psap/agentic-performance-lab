@@ -1,0 +1,25 @@
+{
+  "schema": "trace-replay/attached-agent/v1",
+  "agents": [
+    {
+      "name": "perf-agent",
+      "deployment": "my-openclaw-agent",
+      "service": "my-openclaw-agent",
+      "port": 18790,
+      "model": "openclaw/perf_agent",
+      "token": "change-me-gateway-token",
+      "harness": "openclaw",
+      "workspace": "my-agent-workspace",
+      "rebind": "restore",
+      "model_endpoint": {
+        "configmap": "my-openclaw-agent-config",
+        "key": "openclaw.json",
+        "path": "models.providers.*.baseUrl",
+        "live_file": "/home/node/.openclaw/openclaw.json"
+      },
+      "pod_selector": "app=my-openclaw-agent",
+      "container": "gateway",
+      "jaeger_service": "openclaw-gateway-shell"
+    }
+  ]
+}

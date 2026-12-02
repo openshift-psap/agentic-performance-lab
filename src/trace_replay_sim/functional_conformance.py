@@ -1,6 +1,6 @@
 """Functional conformance checks for recorded agent-trace replays.
 
-The performance plots answer *how long* the replay took.  This module answers
+The performance tables answer *how long* the replay took.  This module answers
 whether the replay followed the recorded workflow.  It deliberately compares
 stable, observable facts rather than model text: turn order, tool counts,
 stateful-backend calls, redacted argument fingerprints, and the first-turn
@@ -16,6 +16,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
@@ -83,12 +84,13 @@ def _check(name: str, passed: bool, expected: Any = None, observed: Any = None, 
 
 
 def _warning(name: str, expected: Any = None, observed: Any = None, details: str = "") -> dict[str, Any]:
-    """Record an explicitly non-strict legacy-backend limitation.
+    """Record an explicitly non-strict check that must not fail the replay.
 
-    A warning is not a functional failure: the real event stream can still
-    prove session identity and tool workflow, while an older backend logger
-    may not expose optional coordinates/fingerprints.  The distinction is
-    preserved in the report so callers do not mistake this for a strict pass.
+    Warnings cover legitimate run-to-run differences (advisory recorded exit
+    codes) and legacy-backend limitations where the real event stream can still
+    prove session identity and tool workflow, while an older backend logger may
+    not expose optional coordinates/fingerprints.  The distinction is preserved
+    in the report so callers do not mistake this for a strict pass.
     """
     result = _check(name, True, expected=expected, observed=observed, details=details)
     result["status"] = "WARN"
@@ -106,11 +108,30 @@ def _expected_tools(session: dict[str, Any]) -> list[dict[str, Any]]:
     for turn in session.get("turns") or []:
         turn_index = int(turn.get("index") or 0)
         for call_index, call in enumerate(turn.get("tool_calls") or []):
+            recorded_result = call.get("recorded_result")
+            try:
+                parsed_result = json.loads(recorded_result) if isinstance(recorded_result, str) else recorded_result
+            except (TypeError, ValueError):
+                parsed_result = None
+            expected_returncode = (
+                int(parsed_result["returncode"])
+                if isinstance(parsed_result, dict) and parsed_result.get("returncode") is not None
+                else None
+            )
+            recorded_output = (
+                str(parsed_result.get("output") or "")
+                if isinstance(parsed_result, dict) else str(recorded_result or "")
+            )
             calls.append({
                 "turn": turn_index,
                 "call": call_index,
                 "name": str(call.get("name") or ""),
                 "arguments_sha256": arguments_sha256(call.get("arguments") or {}),
+                "expected_returncode": expected_returncode,
+                "recorded_dependency_failure": bool(re.search(
+                    r"^\s*(?:(?:ModuleNotFoundError|ImportError):|(?:\S*/)?python(?:\d+(?:\.\d+)?)?:\s*No module named\b)",
+                    recorded_output, re.IGNORECASE | re.MULTILINE,
+                )),
             })
     return calls
 
@@ -122,6 +143,18 @@ def _expected_backend_tools(
     if backend_kind == "appworld":
         return [call for call in expected if call["name"].startswith("mcp__environment__")]
     return list(expected)
+
+
+def backend_bound_calls(
+    session: dict[str, Any], backend_kind: str
+) -> list[dict[str, Any]]:
+    """Return the recorded calls of ``session`` that belong to its backend.
+
+    One predicate decides both which calls the replay routes to the backend and
+    how many backend events a correct collection must contain, so a trace that
+    also runs local tools cannot be measured against the wrong denominator.
+    """
+    return _expected_backend_tools(_expected_tools(session), backend_kind)
 
 
 def _mock_edges(trace_dir: Path, session_id: str) -> list[dict[str, Any]]:
@@ -150,7 +183,7 @@ def _mock_edges(trace_dir: Path, session_id: str) -> list[dict[str, Any]]:
 
 
 def _phase_check(trace_dir: Path, expected_turns: int) -> dict[str, Any]:
-    path = trace_dir / "data/shell/profile-v2/diagrams/per_turn_efficiency.csv"
+    path = trace_dir / "data/shell/profile-v2/tables/per_turn_efficiency.csv"
     if not path.exists():
         return _check("phase_invariant", False, details="per_turn_efficiency.csv is missing")
     try:
@@ -282,7 +315,73 @@ def verify_trace(
                 and observed_commits == [expected_commit],
                 expected={"execution_mode": "sandbox", "base_commit": expected_commit},
                 observed={"execution_modes": observed_modes, "sandbox_base_commits": observed_commits},
-                details="every SWE tool call ran in the pinned OpenShell task-image repository",
+                details="every SWE tool call reached the staged source repository through OpenShell; dependency fidelity is checked separately",
+            ))
+            expected_codes = {
+                (int(call["turn"]), int(call["call"])): call["expected_returncode"]
+                for call in expected_backend if call.get("expected_returncode") is not None
+            }
+            if expected_codes:
+                observed_codes = {
+                    (int(event["turn"]), int(event["call"])): int(event["sandbox_returncode"])
+                    for event in observed_backend
+                    if event.get("turn") is not None and event.get("call") is not None
+                    and event.get("sandbox_returncode") is not None
+                    and (int(event["turn"]), int(event["call"])) in expected_codes
+                }
+                def serializable_codes(codes: dict[tuple[int, int], int]) -> list[dict[str, int]]:
+                    return [
+                        {"turn": turn, "call": call, "returncode": code}
+                        for (turn, call), code in sorted(codes.items())
+                    ]
+                # A recorded command can legitimately end with a different exit
+                # code on a replayed sandbox (flaky tests, timing, environment
+                # drift).  Report how many turns disagreed instead of failing
+                # the whole replay: the exit code is evidence about the
+                # recorded run, not a functional requirement of the workflow.
+                mismatched_turns = sorted({
+                    turn
+                    for (turn, call), expected_code in expected_codes.items()
+                    if observed_codes.get((turn, call)) != expected_code
+                })
+                if mismatched_turns:
+                    measured_turns = len({turn for turn, _call in expected_codes})
+                    exit_code_check = _warning(
+                        "swe_recorded_exit_codes",
+                        expected=serializable_codes(expected_codes),
+                        observed=serializable_codes(observed_codes),
+                        details=(
+                            f"{len(mismatched_turns)} of {measured_turns} measured turns ended "
+                            "with a different exit code than the recording; "
+                            "recorded exit codes are advisory, not a functional failure"
+                        ),
+                    )
+                    exit_code_check["mismatched_turns"] = len(mismatched_turns)
+                    exit_code_check["mismatched_turn_indices"] = mismatched_turns
+                    checks.append(exit_code_check)
+                else:
+                    checks.append(_check(
+                        "swe_recorded_exit_codes",
+                        True,
+                        expected=serializable_codes(expected_codes),
+                        observed=serializable_codes(observed_codes),
+                        details="recorded command exit codes agree with sandbox execution",
+                    ))
+            unexpected_dependency_failures = [
+                (int(event["turn"]), int(event["call"]))
+                for event in observed_backend
+                if event.get("turn") is not None and event.get("call") is not None
+                and event.get("sandbox_dependency_failure")
+                and not next((call["recorded_dependency_failure"] for call in expected_backend
+                              if (int(call["turn"]), int(call["call"]))
+                              == (int(event["turn"]), int(event["call"]))), False)
+            ]
+            checks.append(_check(
+                "swe_dependency_failures",
+                not unexpected_dependency_failures,
+                expected="no new import or missing-module errors relative to the recording",
+                observed=unexpected_dependency_failures,
+                details="a staged checkout alone does not guarantee the recorded task dependencies",
             ))
         actual_pairs = [(event.get("turn"), event.get("call")) for event in observed_backend]
         expected_pairs = [(call["turn"], call["call"]) for call in expected_backend]
