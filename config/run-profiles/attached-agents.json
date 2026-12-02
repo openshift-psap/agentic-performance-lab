@@ -1,0 +1,60 @@
+{
+  "schema": "trace-replay/profile/v2",
+  "cluster": {
+    "nodes": [
+      "worker-example"
+    ],
+    "namespace": "example-benchmark",
+    "system_namespace": "example-benchmark"
+  },
+  "openshell": {
+    "namespace": "example-openshell",
+    "gateway_endpoint": "https://openshell.example-openshell.svc.cluster.local:8080",
+    "gateway_name": "openshell",
+    "client_secret": "openshell-client-tls"
+  },
+  "agent_image": "quay.io/example/openclaw:benchmark",
+  "ownership": {
+    "prefix": "example",
+    "strict": true,
+    "namespaces": [
+      "example-benchmark",
+      "example-openshell"
+    ]
+  },
+  "storage": {
+    "access_mode": "ReadWriteOnce"
+  },
+  "mock": {
+    "topology": "shared"
+  },
+  "run": {
+    "corpus": "data/replay.json",
+    "traces": {
+      "research": 1
+    },
+    "mode": "plan",
+    "out": "results/examples/attached-agents"
+  },
+  "fleet": {
+    "mode": "agents",
+    "agents": [
+      {
+        "deployment": "example-openclaw-01",
+        "service": "example-openclaw-01",
+        "model": "openclaw/perf_agent",
+        "harness": "openclaw",
+        "workspace": "example-workspace-1",
+        "token_env": "BENCHMARK_AGENT_01_TOKEN",
+        "rebind": "restore",
+        "model_endpoint": {
+          "configmap": "example-openclaw-config-01",
+          "key": "openclaw.json",
+          "path": "models.providers.*.baseUrl",
+          "live_file": "/home/node/.openclaw/openclaw.json"
+        }
+      }
+    ]
+  },
+  "description": "Plan one research trace against an existing benchmark agent."
+}

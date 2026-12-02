@@ -41,3 +41,29 @@ def test_fleet_starts_without_attached_agents() -> None:
         warm_slots_by_node={"node-a": [1]},
     )
     assert fleet.attached == []
+
+
+def test_has_measured_traces_ignores_failed_attempts(tmp_path) -> None:
+    from experiment.run_reporting import has_measured_traces
+
+    assert not has_measured_traces(tmp_path)
+
+    (tmp_path / "attempts.jsonl").write_text(
+        '{"position": 0, "ok": false, "error": "boom"}\n', encoding="utf-8"
+    )
+    assert not has_measured_traces(tmp_path)
+
+    (tmp_path / "attempts.jsonl").write_text(
+        '{"position": 0, "ok": false}\n{"position": 1, "ok": true}\n',
+        encoding="utf-8",
+    )
+    assert has_measured_traces(tmp_path)
+
+
+def test_has_measured_traces_survives_a_truncated_record(tmp_path) -> None:
+    from experiment.run_reporting import has_measured_traces
+
+    (tmp_path / "attempts.jsonl").write_text(
+        '{"position": 0, "ok": tr', encoding="utf-8"
+    )
+    assert not has_measured_traces(tmp_path)

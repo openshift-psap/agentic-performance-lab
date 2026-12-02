@@ -12,10 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from .attach import AttachedAgent
-from .cleanup import cleanup_trace_resources
+from .cleanup import cleanup_trace_resources, driver_token_secret_name
 from .config import LOG, log_phase, safe_name
 from .kubernetes import Cluster
 from .metrics import JaegerPortForward
+from .progress import RunObserver
 from .run_state import Experiment, Fleet, RunIdentity, Storage, Workloads
 from .sandbox_manager import stage_swe_repositories
 from .sandbox_probe import PodListingCache
@@ -37,6 +38,7 @@ class TraceDispatcher:
         fleet: Fleet,
         identity: RunIdentity,
         jaeger: JaegerPortForward,
+        observer: RunObserver | None = None,
     ) -> None:
         self.args = args
         self.cluster = cluster
@@ -46,6 +48,7 @@ class TraceDispatcher:
         self.fleet = fleet
         self.identity = identity
         self.jaeger = jaeger
+        self.observer = observer or RunObserver()
         self.errors_path = args.out / "errors.jsonl"
         self.errors_path.unlink(missing_ok=True)
         self._errors_lock = threading.Lock()
@@ -154,6 +157,14 @@ class TraceDispatcher:
                     f"trace {position + 1}/{len(self.experiment.queue)}: {session_id} "
                     f"workload={item['workload']} agent={agent} attempt={attempt + 1}"
                 )
+                self.observer.trace_started(
+                    position=position,
+                    total=len(self.experiment.queue),
+                    session_id=session_id,
+                    workload=str(item["workload"]),
+                    agent=agent,
+                    attempt=attempt + 1,
+                )
                 start = time.time()
                 if attempt > 0 and item["workload"] == "software_engineering_qa":
                     assert self.storage is not None
@@ -218,6 +229,7 @@ class TraceDispatcher:
                     ),
                     driver_model=attached.model if attached else None,
                     driver_token=attached.token if attached else None,
+                    driver_token_secret=attached.token_secret if attached else None,
                     driver_harness=attached.harness if attached else None,
                 )
                 self._collect(
@@ -253,6 +265,15 @@ class TraceDispatcher:
                     }
                 )
                 log_phase(f"trace complete: {trace_dir}")
+                self.observer.trace_finished(
+                    position=position,
+                    session_id=session_id,
+                    workload=str(item["workload"]),
+                    agent=agent,
+                    seconds=time.time() - start,
+                    ok=True,
+                    attempt=attempt + 1,
+                )
                 return {
                     "position": position,
                     "session_id": session_id,
@@ -288,12 +309,22 @@ class TraceDispatcher:
                         with self.errors_path.open("a", encoding="utf-8") as handle:
                             handle.write(json.dumps(error) + "\n")
                     LOG.error("trace failed permanently: %s", error)
+                    self.observer.trace_finished(
+                        position=position,
+                        session_id=session_id,
+                        workload=str(item["workload"]),
+                        agent=agent,
+                        seconds=time.time() - float(locals().get("start") or time.time()),
+                        ok=False,
+                        attempt=attempt + 1,
+                    )
                     return error
                 LOG.warning(
                     "trace failed; retrying: session=%s error=%s", session_id, exc
                 )
             finally:
-                cleanup_trace_resources(self.cluster, job, corpus_configmap)
+                token_secret = driver_token_secret_name(job) if job and attached and attached.token else ""
+                cleanup_trace_resources(self.cluster, job, corpus_configmap, token_secret)
         raise AssertionError("unreachable")
 
     def _collect(
@@ -341,6 +372,7 @@ class TraceDispatcher:
                     attached.jaeger_service if attached else "openclaw-gateway-shell"
                 ),
                 pod_listing=self._sandbox_listing,
+                swe_staged_run_key=item.get("swe_staged_run_key", ""),
             )
 
         try:

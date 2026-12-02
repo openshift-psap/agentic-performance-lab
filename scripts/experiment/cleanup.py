@@ -14,8 +14,14 @@ def delete_owned(cluster: Cluster, namespace: str, kind: str, name: str) -> None
         LOG.warning("owned cleanup failed for %s/%s: %s", kind, name, exc)
 
 
-def cleanup_trace_resources(cluster: Cluster, job: str, corpus_configmap: str) -> None:
-    """Remove the Job and corpus ConfigMap created for one trace attempt."""
-    for kind, name in (("job", job), ("configmap", corpus_configmap)):
+def driver_token_secret_name(job: str) -> str:
+    return f"{job}-gateway-token"
+
+
+def cleanup_trace_resources(
+    cluster: Cluster, job: str, corpus_configmap: str, token_secret: str = "",
+) -> None:
+    """Remove the owned Job and its per-attempt inputs."""
+    for kind, name in (("job", job), ("secret", token_secret), ("configmap", corpus_configmap)):
         if name:
             delete_owned(cluster, cluster.namespace, kind, name)

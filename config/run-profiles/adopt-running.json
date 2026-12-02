@@ -1,0 +1,50 @@
+{
+  "schema": "trace-replay/profile/v2",
+  "cluster": {
+    "nodes": [
+      "worker-example"
+    ],
+    "namespace": "example-benchmark",
+    "system_namespace": "example-benchmark"
+  },
+  "openshell": {
+    "namespace": "example-openshell",
+    "gateway_endpoint": "https://openshell.example-openshell.svc.cluster.local:8080",
+    "gateway_name": "openshell",
+    "client_secret": "openshell-client-tls"
+  },
+  "agent_image": "quay.io/example/openclaw:benchmark",
+  "ownership": {
+    "prefix": "example",
+    "strict": true,
+    "namespaces": [
+      "example-benchmark",
+      "example-openshell"
+    ]
+  },
+  "storage": {
+    "access_mode": "ReadWriteOnce"
+  },
+  "mock": {
+    "topology": "shared"
+  },
+  "run": {
+    "corpus": "data/replay.json",
+    "traces": {
+      "research": 1
+    },
+    "mode": "plan",
+    "out": "results/examples/adopt-running"
+  },
+  "fleet": {
+    "mode": "discover",
+    "discover": {
+      "name_prefix": "example-openclaw-",
+      "limit": 1,
+      "probe": false,
+      "harness": "openclaw",
+      "model": "openclaw/perf_agent"
+    }
+  },
+  "description": "Find agents through Kubernetes in the benchmark namespace and plan one research trace."
+}

@@ -67,6 +67,20 @@ def test_output_validation_rejects_missing_resource_table(tmp_path):
         validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, expected_backend_calls=1, backend_dir_name="backend")
 
 
+def test_output_validation_rejects_no_mock_requests(tmp_path):
+    trace = valid_trace(tmp_path)
+    (trace / "data/shell/mock_edges.jsonl").write_text("")
+    with pytest.raises(OutputValidationError, match="mock_edges.jsonl is missing or empty"):
+        validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, expected_backend_calls=1, backend_dir_name="backend")
+
+
+def test_output_validation_rejects_empty_backend_table_for_expected_calls(tmp_path):
+    trace = valid_trace(tmp_path)
+    write_csv(trace / "data/backend/backend_calls.csv", ["tool", "turn", "call"], [])
+    with pytest.raises(OutputValidationError, match="backend_calls.csv expected at least 1 rows"):
+        validate_trace_output(trace, expected_turns=2, expected_tool_calls=1, expected_backend_calls=1, backend_dir_name="backend")
+
+
 def test_output_validation_measures_backend_rows_against_backend_calls(tmp_path):
     """Local tools belong in the shell tables only, not in the backend table."""
     trace = valid_trace(tmp_path)

@@ -1088,7 +1088,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             recorder.emit(record)
 
             if trace_id and parent_span_id:
-                _export_span(trace_id, parent_span_id, "mock-llm.turn", t_recv_ns, t_end_emit_ns, {
+                _export_span(trace_id, parent_span_id, "mock-llm.turn", record["t_recv_wall_ns"], record["t_end_emit_wall_ns"], {
                     "mock.session_id": str(replay.get("session_id")),
                     "mock.turn_seq": int(replay.get("turn_seq") or 0),
                     "mock.output_tokens": output_tokens,
@@ -1104,7 +1104,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                     "mock.phantom": bool(replay.get("phantom")),
                 })
                 _export_span(trace_id, parent_span_id, "mock-llm.first_content",
-                             t_first_emit_ns, t_first_emit_ns + 1_000_000,
+                             record["t_first_emit_wall_ns"], record["t_first_emit_wall_ns"] + 1_000_000,
                              {"mock.ttft_measured_ms": record["ttft_measured_ms"]})
 
         # -- routing ----------------------------------------------------------

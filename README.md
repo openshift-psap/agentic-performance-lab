@@ -118,19 +118,22 @@ values explicitly:
 | Kueue webhook | `TRACE_REPLAY_KUEUE_NAMESPACE`, `TRACE_REPLAY_KUEUE_WEBHOOK_SERVICE` | only if non-default | Defaults to `kueue-system/kueue-webhook-service`. |
 | Workspace storage class | `STORAGE_CLASS` (bench) or `TRACE_REPLAY_WORKSPACE_STORAGE_CLASS` / `--workspace-storage-class` | no | Empty uses the cluster default. |
 | Workspace PVCs | `PVCS=node-a=pvc-a,node-b=pvc-b` (bench) / `--workspace-pvcs` | no | Existing RWO claims, one per node; otherwise the controller creates run-owned workspace PVCs. |
-| AppWorld data PVC | `TRACE_REPLAY_APPWORLD_DATA_PVC` / `--appworld-data-pvc` | for `pa` workload | Bound RWO claim in the AppWorld backend namespace (`trace-replay` by default), schedulable on the selected control node. |
-| AppWorld data source | `TRACE_REPLAY_APPWORLD_DATA` / `--appworld-data` | for `pa` staging | Directory containing `base_dbs/` and `tasks/`; staged into `/appworld/data/`. |
+| AppWorld data PVC | `TRACE_REPLAY_APPWORLD_DATA_PVC` / `--appworld-data-pvc` | no | Override only. By default the controller reuses the claim an existing AppWorld backend already mounts, else `<resource-prefix>-appworld-data`. |
+| AppWorld data source | `TRACE_REPLAY_APPWORLD_DATA` / `--appworld-data` | for `pa` staging | Directory containing `base_dbs/` and `tasks/`; staged into `/appworld/data/` only when the claim has no dataset. |
 | AppWorld backend image | `k8s/appworld-backend.yaml` | for `pa` | Defaults to `ghcr.io/stonybrooknlp/appworld:latest`; mirror it if your registry cannot pull it. |
 | AppWorld task map | `TRACE_REPLAY_APPWORLD_TASK_MAP` / `--appworld-task-map` | for `pa` | Must contain an entry for every selected PA session ID. The shipped full map covers 25 sessions; rebuild it for a custom corpus. |
-| Reuse AppWorld data | `TRACE_REPLAY_SKIP_APPWORLD_STAGING=1` / `--skip-appworld-staging` | for a pre-populated PVC | Skips staging and checks `/appworld/data/base_dbs/spotify.db` and `/appworld/data/tasks`; the PVC must already contain the complete data and does not need the controller ownership label. |
+| Reuse AppWorld data | `TRACE_REPLAY_SKIP_APPWORLD_STAGING=1` / `--skip-appworld-staging` | no | Read-only mode: verify a pre-populated claim and never write to it; the PVC does not need the controller ownership label. |
 | Thanos | `THANOS_HOST`; optional `PROM_TOKEN` | no | CPU/memory collection only. If unset or unreachable, the manifest records a warning and traces still complete. |
 
-By default the controller creates or reuses an **owned** AppWorld PVC and stages
-data from `--appworld-data`. An existing PVC without the
-`managed-by: trace-replay-experiment` label is refused in that mode, so a
-customer-owned volume cannot be overwritten by accident. Use
-`--skip-appworld-staging` (or `TRACE_REPLAY_SKIP_APPWORLD_STAGING=1`) to reuse a
-pre-populated claim instead.
+Selecting `pa` is what declares the AppWorld dependency: the controller then
+picks the data claim from the cluster rather than from flags. It reuses the
+claim a running AppWorld backend already mounts when that claim is populated,
+falls back to `<resource-prefix>-appworld-data` when nothing is deployed, and
+stages from `--appworld-data` only when the dataset is missing. An existing
+owned PVC without the `managed-by: trace-replay-experiment` label is refused,
+so a customer-owned volume cannot be overwritten by accident. Use
+`--skip-appworld-staging` (or `TRACE_REPLAY_SKIP_APPWORLD_STAGING=1`) to only
+verify a claim and never write to it.
 
 Before using a pre-populated PVC, confirm:
 
@@ -231,21 +234,129 @@ flag set instead of the benchmark shorthand: explicit per-workload plan, node
 placement, storage class and access mode, gateway endpoint, and resume options.
 Use `--plan` there for the non-mutating check.
 
-### Attach an existing agent
+### Run an experiment
 
-`--attach-agent` runs traces against an agent that is already deployed, without
-creating an agent or a sandbox. The controller still deploys this run's mock,
-trace Jobs, and telemetry, and it puts the agent's model endpoint back
-afterward when the manifest says `rebind: restore`. See
-`config/attached-agent.example.json` for the manifest fields.
+`scripts/run.py` is the lab entry point and it takes **one argument: the
+profile**.
 
 ```bash
-./run.sh --execute --attach-agent config/attached-agent.example.json ...
+python3 scripts/run.py mixed-warm
 ```
 
-Attach mode reuses the agent's own workspace and configuration, so it rejects
-workloads the controller would otherwise stage (`swebench`, `appworld`), a warm
-pool, and the sidecar mock topology.
+`config/run-profiles/mixed-warm.json` is the whole run: the cluster and its
+allowed nodes, the OpenShell gateway and CLI version, the agent image,
+ownership, storage, mock topology, the corpus, which traces to replay and how
+they split across agents, the run directory, and whether the fleet already
+exists (`deploy`, plus `reuse` for a fleet deployed earlier), or whether this
+run points at agents it did not deploy (`agents`) or finds them (`discover`).
+Editing that file is how a run changes — there are no flags to remember:
+
+```json
+"run":   { "out": "results/mixed-warm", "traces": {"swe": 1, "pa": 1, "research": 1, "cust": 1},
+           "mode": "execute" },
+"fleet": { "mode": "deploy", "reuse": true, "reconcile_agents": false }
+```
+
+`"mode": "plan"` writes the deployment plan and stops before touching the
+cluster; a path works in place of a shipped name
+(`run.py config/run-profiles/mixed-warm.json`). The agent count and warm pool
+default to the number of selected traces, because one trace runs per agent slot.
+
+To set model pacing, add `"ttft_ms"` and `"itl_ms"` under `"mock"`, for example
+`"mock": {"topology": "shared", "ttft_ms": 85, "itl_ms": 5}`. Both values are
+in milliseconds and apply to all simulator topologies. Leave both unset to use
+the simulator's existing timing configuration.
+
+While a run is in flight, `run.py` draws a status block showing the phase, how
+many traces are done, running, and queued, per-trace elapsed time, and the total
+elapsed time; timestamped events scroll above it. `"live": false` in the profile
+falls back to plain event lines.
+
+The full schema, every controller flag, and the deploy-then-resume recipe are in
+[docs/run-cli.md](docs/run-cli.md); `config/run-profile.template.json` lists every
+field with a comment, including the fleet modes you are not using.
+
+`scripts/bench` stays the sample-corpus shorthand: workload distributions,
+simulated model timings, quick restart, and session listing against
+`data/replay.json`.
+
+### Attach an existing agent
+
+`fleet.mode: "agents"` runs traces against agents that are already running,
+without creating an agent or a sandbox. The controller still deploys this run's
+mock, trace Jobs, and telemetry, and it puts an agent's model endpoint back
+afterward when its entry says `rebind: restore`. See
+`config/attached-agent.example.json` for the fields.
+
+An entry identifies an existing in-cluster Deployment, its Service, and its
+`model_endpoint`. The simulator stays behind a ClusterIP. Set `rebind: "restore"`
+to temporarily point a benchmark-owned agent at the run's simulator and restore
+its configuration afterward. With `rebind: "none"`, the agent is not modified;
+the run verifies that its live endpoint already points to this run's simulator.
+If it cannot verify the endpoint, the run stops before replay.
+
+For gateway authentication, an agent can reference an existing Secret in the
+benchmark namespace using `"token_secret": {"name": "agent-auth", "key": "token"}`.
+The driver reads that Secret directly; the controller must have permission to
+check it before the run. `token_env` remains available as an alternative.
+
+For SWE, an attached slot must have the matching task image, pinned checkout, and command mappings for the selected trace. Before replay, the runner checks benchmark ownership and placement. If the compatible workspace has changes, it saves a complete local archive under the run's `attached-workspace-backups` directory and resets the checkout. A different image or mapping still requires a separately prepared sandbox.
+
+### Adopt whatever is already running
+
+`fleet.mode: "discover"` finds the agents instead of making you describe them.
+The profile says where to look; discovery lists the Deployments that match,
+keeps the ones with a ready pod, resolves the Service in front of them, reads
+the workspace from the pod's environment and the gateway token from the agent's
+own ConfigMap, then probes each endpoint through a local port-forward and
+records which wrapper answered:
+
+```
+fleet: openclaw-01: token from openclaw-01-config
+fleet: openclaw-01: openclaw (openclaw/perf_agent) serving openclaw, openclaw/default, openclaw/perf_agent
+```
+
+```json
+"fleet": {
+  "mode": "discover",
+  "discover": {
+    "namespace": "acme-agents",
+    "name_prefix": "hermes-",
+    "label_selector": null,
+    "limit": 4,
+    "probe": true,
+    "harness": null,
+    "model": null,
+    "token": null,
+    "rebind": "none"
+  }
+}
+```
+
+Everything discovered this way is read-only until the run starts: listing,
+reading a ConfigMap, and a port-forward are reads, and the probe is one tiny
+request per protocol. Discovery and hand-written entries for in-cluster
+Deployments can be combined, and the two never merge: the profile's `fleet.agents`
+is exactly what runs. A probe that finds nothing tells you what
+to declare: `harness` picks the wrapper, `model` names the model, `token` is the
+credential, and `rebind: "restore"` rewires the agent's model endpoint and puts
+it back afterward. Execution requires a `model_endpoint` for each attached
+agent, even when `rebind` is `"none"`; discovery resolves it from the ConfigMap
+the Deployment mounts and the config directory the gateway names, and prints the
+exact entry for every agent it found but the profile does not name.
+
+The wrapper is the adapter between the framework and an agent it did not
+deploy. Two ship today: `openclaw` (the OpenAI Responses API,
+`/v1/responses`) and `openai-compatible` (`/v1/chat/completions`). A harness
+with another protocol needs an adapter next to those in
+`src/trace_replay_sim/harnesses.py`; discovery will then recognize it by probe
+without any change to the profile.
+
+Whichever workload you put in `run.traces` is the workload that runs — but only
+`research` and `cust` work for an adopted agent today, because `swe` and
+`appworld` prepare the agent's workspace and configuration, and the run cannot
+do that for an agent whose layout it does not own. The run refuses those two up
+front rather than measuring something it did not set up.
 
 Cluster settings are flags or environment variables: `NODES` (or `--nodes`),
 `KUBECONFIG`, `THANOS_HOST` (the Thanos querier route used for CPU/memory
@@ -260,7 +371,7 @@ allow-list, empty accepts any), `TRACE_REPLAY_OPENCLAW_IMAGE`,
 
 Each run writes per-turn and per-tool CSV and JSON, OpenTelemetry traces, cgroup
 and Prometheus CPU/memory series, sandbox and tool timing, node and warm-pool
-assignments, and the analysis plots.
+assignments, and one run-level latency and resource table.
 
 Before requesting cluster access, `scripts/check_local_readiness.sh` runs the
 same 100-agent queue-building path locally, without touching the cluster.

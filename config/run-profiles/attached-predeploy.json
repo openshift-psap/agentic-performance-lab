@@ -1,0 +1,108 @@
+{
+  "schema": "trace-replay/profile/v2",
+  "cluster": {
+    "nodes": [
+      "worker-example"
+    ],
+    "namespace": "example-benchmark",
+    "system_namespace": "example-benchmark"
+  },
+  "openshell": {
+    "namespace": "example-openshell",
+    "gateway_endpoint": "https://openshell.example-openshell.svc.cluster.local:8080",
+    "gateway_name": "openshell",
+    "client_secret": "openshell-client-tls"
+  },
+  "agent_image": "quay.io/example/openclaw:benchmark",
+  "ownership": {
+    "prefix": "example",
+    "strict": true,
+    "namespaces": [
+      "example-benchmark",
+      "example-openshell"
+    ]
+  },
+  "storage": {
+    "access_mode": "ReadWriteOnce"
+  },
+  "mock": {
+    "topology": "shared"
+  },
+  "run": {
+    "corpus": "data/replay.json",
+    "traces": {
+      "swe": 1,
+      "pa": 1,
+      "research": 1,
+      "cust": 1
+    },
+    "mode": "plan",
+    "out": "results/examples/attached-predeploy"
+  },
+  "fleet": {
+    "mode": "agents",
+    "agents": [
+      {
+        "deployment": "example-openclaw-01",
+        "service": "example-openclaw-01",
+        "model": "openclaw/perf_agent",
+        "harness": "openclaw",
+        "workspace": "example-workspace-1",
+        "token_env": "BENCHMARK_AGENT_01_TOKEN",
+        "rebind": "restore",
+        "model_endpoint": {
+          "configmap": "example-openclaw-config-01",
+          "key": "openclaw.json",
+          "path": "models.providers.*.baseUrl",
+          "live_file": "/home/node/.openclaw/openclaw.json"
+        }
+      },
+      {
+        "deployment": "example-openclaw-02",
+        "service": "example-openclaw-02",
+        "model": "openclaw/perf_agent",
+        "harness": "openclaw",
+        "workspace": "example-workspace-2",
+        "token_env": "BENCHMARK_AGENT_02_TOKEN",
+        "rebind": "restore",
+        "model_endpoint": {
+          "configmap": "example-openclaw-config-02",
+          "key": "openclaw.json",
+          "path": "models.providers.*.baseUrl",
+          "live_file": "/home/node/.openclaw/openclaw.json"
+        }
+      },
+      {
+        "deployment": "example-openclaw-03",
+        "service": "example-openclaw-03",
+        "model": "openclaw/perf_agent",
+        "harness": "openclaw",
+        "workspace": "example-workspace-3",
+        "token_env": "BENCHMARK_AGENT_03_TOKEN",
+        "rebind": "restore",
+        "model_endpoint": {
+          "configmap": "example-openclaw-config-03",
+          "key": "openclaw.json",
+          "path": "models.providers.*.baseUrl",
+          "live_file": "/home/node/.openclaw/openclaw.json"
+        }
+      },
+      {
+        "deployment": "example-openclaw-04",
+        "service": "example-openclaw-04",
+        "model": "openclaw/perf_agent",
+        "harness": "openclaw",
+        "workspace": "example-workspace-4",
+        "token_env": "BENCHMARK_AGENT_04_TOKEN",
+        "rebind": "restore",
+        "model_endpoint": {
+          "configmap": "example-openclaw-config-04",
+          "key": "openclaw.json",
+          "path": "models.providers.*.baseUrl",
+          "live_file": "/home/node/.openclaw/openclaw.json"
+        }
+      }
+    ]
+  },
+  "description": "Plan the four sample trajectories against a prepared in-cluster fleet."
+}

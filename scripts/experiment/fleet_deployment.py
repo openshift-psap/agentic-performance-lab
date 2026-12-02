@@ -52,6 +52,12 @@ def resume_layout(
     )
     # Pending existing Deployments keep their recorded node selector; only
     # truly missing slots would require placement on the preferred node.
+    if getattr(args, "derived_resume_prefixes", False) and len(missing) == args.agents:
+        raise RuntimeError(
+            f"no owned fleet recorded for {args.out} under "
+            f"{args.reuse_existing_agent_prefix}; run without "
+            "--resume-existing-run to deploy one"
+        )
     moved_or_missing = set(missing) if planned_resume_nodes is None else set()
     unsupported_swe = sorted(
         index
