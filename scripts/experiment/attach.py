@@ -13,6 +13,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
 
+import yaml
+
+from trace_replay_sim.harnesses import get_harness
+
 if TYPE_CHECKING:
     from .kubernetes import Cluster
 
@@ -65,6 +69,7 @@ class AttachedAgent:
     node: str = ""
     token_env: str = ""
     token_secret: TokenSecret | None = None
+    telemetry_file: str | None = None
 
     def driver_url(self, namespace: str) -> str:
         """URL the replay driver uses to reach this agent."""
@@ -180,10 +185,15 @@ def live_base_urls(cluster: Cluster, agent: AttachedAgent) -> list[str]:
     )
     try:
         document = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise AttachError(
-            f"attached agent {agent.name} has an unreadable live config"
-        ) from exc
+    except json.JSONDecodeError:
+        try:
+            document = yaml.safe_load(text)
+        except yaml.YAMLError as yaml_exc:
+            raise AttachError(
+                f"attached agent {agent.name} has an unreadable live config"
+            ) from yaml_exc
+    if not isinstance(document, dict):
+        raise AttachError(f"attached agent {agent.name} has an unreadable live config")
     return _get_json_path(document, endpoint.path)
 
 
@@ -274,7 +284,21 @@ def _parse_agent(index: int, entry: Any) -> AttachedAgent:
     for label, value in (("name", name), ("deployment", deployment), ("service", service)):
         if not _DNS_LABEL.fullmatch(value):
             raise AttachError(f"agent[{index}] has an invalid {label}: {value!r}")
-    port = entry.get("port", 18790)
+    harness_name = str(entry.get("harness") or "openclaw").strip()
+    try:
+        adapter = get_harness(harness_name)
+    except ValueError as exc:
+        raise AttachError(
+            f"agent[{index}] has an unsupported harness {harness_name!r}"
+        ) from exc
+    raw_model = entry.get("model")
+    if raw_model is None:
+        model = adapter.default_model
+    elif isinstance(raw_model, str) and raw_model.strip():
+        model = raw_model.strip()
+    else:
+        raise AttachError(f"agent[{index}].model must be a non-empty string")
+    port = entry.get("port", adapter.default_port)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise AttachError(f"agent[{index}] has an invalid port: {port!r}")
     endpoint_payload = entry.get("model_endpoint")
@@ -323,16 +347,37 @@ def _parse_agent(index: int, entry: Any) -> AttachedAgent:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", token_env):
             raise AttachError(f"agent[{index}] has an invalid token_env name")
         token = os.environ.get(token_env, "").strip()
+    if adapter.name == "hermes" and not token and token_secret is None:
+        raise AttachError(
+            f"agent[{index}] uses Hermes API Server, which requires an "
+            "API_SERVER_KEY bearer token; configure token, token_env, or token_secret"
+        )
+    telemetry_file = entry.get("telemetry_file")
+    if telemetry_file is not None:
+        if not isinstance(telemetry_file, str) or not telemetry_file.strip():
+            raise AttachError(
+                f"agent[{index}].telemetry_file must be a non-empty absolute path"
+            )
+        telemetry_file = telemetry_file.strip()
+        if (
+            not telemetry_file.startswith("/")
+            or "\x00" in telemetry_file
+            or any(part == ".." for part in telemetry_file.split("/"))
+            or any(ord(character) < 32 or ord(character) == 127 for character in telemetry_file)
+        ):
+            raise AttachError(
+                f"agent[{index}].telemetry_file must be an absolute path without '..' or control characters"
+            )
     return AttachedAgent(
         name=name,
         deployment=deployment,
         service=service,
         port=port,
-        model=_required_string(entry, "model", index),
+        model=model,
         token=token,
         token_env=token_env,
         token_secret=token_secret,
-        harness=str(entry.get("harness") or "openclaw"),
+        harness=adapter.name,
         workspace=str(entry.get("workspace") or "").strip(),
         pod_selector=str(
             entry.get("pod_selector") or (f"app={deployment}" if deployment else "")
@@ -341,6 +386,7 @@ def _parse_agent(index: int, entry: Any) -> AttachedAgent:
         jaeger_service=str(entry.get("jaeger_service") or "openclaw-gateway-shell"),
         rebind=rebind,
         model_endpoint=endpoint_config,
+        telemetry_file=telemetry_file,
     )
 
 
@@ -443,7 +489,7 @@ def _restart(cluster: Cluster, agent: AttachedAgent) -> None:
 def _dicts_at(document: Any, segments: list[str]) -> list[dict[str, Any]]:
     current = [document]
     for segment in segments:
-        following = []
+        following: list[dict[str, Any]] = []
         for item in current:
             if not isinstance(item, dict):
                 continue

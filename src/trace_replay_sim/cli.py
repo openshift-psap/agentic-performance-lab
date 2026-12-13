@@ -10,7 +10,7 @@ from trace_replay_sim.collect import collect
 from trace_replay_sim.driver import drive
 from trace_replay_sim.ingest import ingest
 from trace_replay_sim.mock_llm import DELAY_PROFILES, is_phantom_turn, serve
-from trace_replay_sim.harnesses import available_harnesses
+from trace_replay_sim.harnesses import available_harnesses, get_harness
 from trace_replay_sim.workloads import split_corpus
 
 
@@ -153,6 +153,19 @@ def main(argv: list[str] | None = None) -> int:
     p_v2.add_argument("--driver-requests", default=None)
     p_v2.add_argument("--out", required=True)
 
+    p_agent_profile = sub.add_parser(
+        "profile-agent-telemetry",
+        help="Normalize an agent observer JSONL stream into the shared profile schema",
+    )
+    p_agent_profile.add_argument("--agent", required=True)
+    p_agent_profile.add_argument("--events", required=True)
+    p_agent_profile.add_argument(
+        "--driver-requests",
+        default=None,
+        help="requests.jsonl used to select this replay's run-scoped agent sessions",
+    )
+    p_agent_profile.add_argument("--out", required=True)
+
     p_audit = sub.add_parser("audit-corpus", help="Audit replay fidelity and classify sessions")
     p_audit.add_argument("--corpus", required=True)
     p_audit.add_argument("--out", required=True)
@@ -230,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0 if summary["errors"] == 0 else 2
     if args.cmd == "collect":
-        report = collect(
+        collection_report = collect(
             Path(args.out),
             start=args.start,
             end=args.end,
@@ -238,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
             ns_openshell=args.ns_openshell,
             openclaw_pod=args.openclaw_pod,
         )
-        print(json.dumps(report, indent=2))
+        print(json.dumps(collection_report, indent=2))
         return 0
     if args.cmd == "derive":
         from trace_replay_sim.derive import derive as run_derive
@@ -272,8 +285,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(summary, indent=2))
         return 0
     if args.cmd == "profile-v2":
-        from trace_replay_sim.profiler_v2 import profile
-        summary = profile(
+        from trace_replay_sim.profiler_v2 import profile as run_profile_v2
+        summary = run_profile_v2(
             traces=Path(args.traces),
             mock_edges=Path(args.mock_edges) if args.mock_edges else None,
             prom=Path(args.prom) if args.prom else None,
@@ -281,6 +294,44 @@ def main(argv: list[str] | None = None) -> int:
             out=Path(args.out),
         )
         print(json.dumps(summary, indent=2))
+        return 0
+    if args.cmd == "profile-agent-telemetry":
+        from trace_replay_sim.agent_telemetry import (
+            load_driver_agent_session_ids,
+            load_observer_jsonl,
+            write_agent_profile,
+        )
+
+        api_adapter = get_harness(args.agent)
+        adapter = api_adapter.telemetry_adapter()
+        if adapter is None:
+            raise SystemExit(f"agent {args.agent!r} has no telemetry adapter")
+        records = load_observer_jsonl(Path(args.events))
+        if args.driver_requests:
+            session_ids = load_driver_agent_session_ids(Path(args.driver_requests))
+            records = [
+                record
+                for record in records
+                if record.get("session_id") in session_ids
+            ]
+            if not records:
+                raise SystemExit(
+                    "no Hermes observer events matched the measured driver sessions"
+                )
+        measurements = adapter.normalize(records)
+        if not measurements:
+            raise SystemExit("no measured Hermes observer turns were available")
+        write_agent_profile(measurements, Path(args.out), agent=api_adapter.name)
+        print(
+            json.dumps(
+                {
+                    "out": args.out,
+                    "turns": len(measurements),
+                    "tools": sum(item.tool_count for item in measurements),
+                },
+                indent=2,
+            )
+        )
         return 0
     if args.cmd == "audit-corpus":
         from trace_replay_sim.audit_corpus import audit_corpus
@@ -292,8 +343,8 @@ def main(argv: list[str] | None = None) -> int:
         summary = study(Path(args.root), Path(args.out))
         print(json.dumps(summary, indent=2))
         return 0
-    report = write_report(Path(args.results_dir))
-    print(report)
+    report_path = write_report(Path(args.results_dir))
+    print(report_path)
     return 0
 
 

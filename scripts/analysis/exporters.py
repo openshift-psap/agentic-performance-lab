@@ -15,6 +15,9 @@ BUCKET_SIZE = 5
 BUCKET_SOURCE_FIELDS = (
     "context_assembly_ms",
     "response_processing_ms",
+    "agent_tool_execution_ms",
+    "agent_container_cpu_cores_p95",
+    "agent_container_memory_mib_p95",
     "openclaw_gateway_cpu_cores_p95",
     "openclaw_gateway_memory_mib_p95",
     "openshell_sandbox_cpu_cores_p95",
@@ -68,8 +71,10 @@ def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Pat
     """Write the one exported table of a run: per turn, all traces, with resource distributions."""
     fields = [
         *BUCKET_FIELDS,
-        "trace", "session_id", "workload", "agent", "trace_id", "turn",
+        "trace", "session_id", "workload", "agent", "measurement_source",
+        "trace_id", "turn", "agent_turn_id",
         "context_assembly_ms", "response_processing_ms", "openshell_execution_ms",
+        "agent_tool_execution_ms",
         "input_tokens", "output_tokens", "prompt_chars", "request_bytes",
         "input_messages", "input_message_chars", "tool_count",
         *resource_stat_fields(),
@@ -79,20 +84,39 @@ def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Pat
     for summary in rows:
         trace_dir = experiment / "traces" / str(summary["trace"])
         source = trace_dir / "data/shell/profile-v2/tables/per_turn_latency.csv"
-        if not source.exists():
+        if summary.get("measurement_source") == "agent_native":
+            source = trace_dir / "data/shell/profile-v2/tables/agent_per_turn.csv"
+            if not source.exists():
+                continue
+            measurement_source = "agent_native"
+            stats_by_turn = {}
+        elif source.exists():
+            measurement_source = "jaeger"
+            stats_by_turn = turn_resource_stats(trace_dir)
+        else:
             continue
-        stats_by_turn = turn_resource_stats(trace_dir)
         with source.open(encoding="utf-8", newline="") as handle:
-            for item in csv.DictReader(handle):
+            for index, item in enumerate(csv.DictReader(handle)):
                 record = {
                     "trace": summary["trace"], "session_id": summary["session_id"],
-                    "workload": summary["workload"], "agent": summary["agent"], **item,
+                    "workload": summary["workload"], "agent": summary["agent"],
+                    "measurement_source": measurement_source, **item,
                 }
-                try:
-                    resource_key = (str(item["trace_id"]), int(item["turn"]))
-                except (KeyError, TypeError, ValueError):
-                    resource_key = ("", -1)
-                record.update(stats_by_turn.get(resource_key, {"resource_window_status": "unavailable"}))
+                if measurement_source == "agent_native":
+                    record.update({
+                        "trace_id": "",
+                        "turn": index,
+                        "agent_turn_id": item.get("turn_id", ""),
+                        "openshell_execution_ms": "",
+                        "agent_tool_execution_ms": item.get("tool_execution_ms", ""),
+                        "resource_window_status": "unavailable",
+                    })
+                else:
+                    try:
+                        resource_key = (str(item["trace_id"]), int(item["turn"]))
+                    except (KeyError, TypeError, ValueError):
+                        resource_key = ("", -1)
+                    record.update(stats_by_turn.get(resource_key, {"resource_window_status": "unavailable"}))
                 combined.append(record)
     _add_turn_buckets(combined)
     with (out / "per_turn_latency.csv").open("w", encoding="utf-8", newline="") as handle:
@@ -123,9 +147,13 @@ def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Pat
         "The separate model-call and context-to-model-end timings remain in each trace's "
         "`per_turn_latency.csv`, alongside `context_boundary_events.csv`.\n"
         "- `response_processing_ms` and `openshell_execution_ms` keep their source-profile "
-        "boundaries; `tool_count` is the turn's recorded tool calls.\n"
+        "boundaries; `agent_tool_execution_ms` contains agent-reported tool durations and is "
+        "not a sandbox-only timing; `tool_count` is the turn's recorded tool calls. Native "
+        "agent turns have no Jaeger trace ID or per-turn resource window, so those fields remain "
+        "blank or unavailable.\n"
         "- Resource columns summarize cgroup samples for each recorded model turn, per component "
-        "(`openclaw_gateway`, `openshell_sandbox`) and metric (`cpu_cores`, `memory_mib`): "
+        "(`agent_container`, `openclaw_gateway`, `openshell_sandbox`) and metric "
+        "(`cpu_cores`, `memory_mib`): "
         "`p50`, `mean`, `p95`, `peak`, and sample count. The window starts at the turn's context "
         "boundary and ends at the next context boundary in that harness run, or the harness end "
         "for its last turn. CPU rates spanning a boundary are excluded; memory values are cgroup "

@@ -65,6 +65,49 @@ def test_functional_conformance_rejects_wrong_arguments(tmp_path):
     assert "stateful_backend_arguments" in [check["name"] for check in report["checks"] if check["status"] == "FAIL"]
 
 
+def test_functional_conformance_warns_on_empty_request_after_recorded_turns(tmp_path):
+    trace = _make_trace(tmp_path)
+    with (trace / "data/shell/mock_edges.jsonl").open("a") as edges_file:
+        edges_file.write(json.dumps({
+            "session_id": "session-1",
+            "turn_seq": 2,
+            "n_tool_calls": 0,
+            "recorded_tool_calls": 0,
+            "input_tokens": 0,
+            "exhausted": True,
+            "miss": False,
+        }) + "\n")
+
+    report = verify_trace(trace)
+
+    assert report["status"] == "PASS_WITH_WARNINGS"
+    assert report["passed"] is True
+    assert report["observed_model_turns"] == 2
+    check = next(check for check in report["checks"] if check["name"] == "empty_post_trajectory_exhaustion")
+    assert check["status"] == "WARN"
+    assert check["observed"] == {"requests": 1, "turn_indices": [2]}
+
+
+def test_functional_conformance_rejects_nonempty_request_after_recorded_turns(tmp_path):
+    trace = _make_trace(tmp_path)
+    with (trace / "data/shell/mock_edges.jsonl").open("a") as edges_file:
+        edges_file.write(json.dumps({
+            "session_id": "session-1",
+            "turn_seq": 2,
+            "n_tool_calls": 0,
+            "recorded_tool_calls": 0,
+            "input_tokens": 1,
+            "exhausted": True,
+            "miss": False,
+        }) + "\n")
+
+    report = verify_trace(trace)
+
+    assert report["status"] == "FAIL"
+    failed_checks = [check["name"] for check in report["checks"] if check["status"] == "FAIL"]
+    assert "model_turn_sequence" in failed_checks
+
+
 def test_swe_conformance_rejects_new_missing_dependency_even_with_zero_exit(tmp_path):
     trace = tmp_path / "swe-trace"
     (trace / "data/shell/profile-v2/tables").mkdir(parents=True)

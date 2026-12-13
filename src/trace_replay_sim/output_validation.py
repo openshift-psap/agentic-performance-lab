@@ -13,6 +13,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .agent_telemetry import AGENT_PROFILE_SCHEMA
+
 
 REQUIRED_TABLES = (
     "per_turn_latency.csv", "per_turn_efficiency.csv", "per_tool_latency.csv",
@@ -95,28 +97,72 @@ def validate_trace_output(
     profile = shell / "profile-v2"
     tables = profile / "tables"
     failures: list[str] = []
+    agent_profile_path = profile / "agent_profile.json"
+    agent_profile = _json(agent_profile_path, None)
+    has_agent_profile = (
+        isinstance(agent_profile, dict)
+        and agent_profile.get("schema") == AGENT_PROFILE_SCHEMA
+    )
+    if agent_profile_path.exists() and not has_agent_profile:
+        failures.append(f"{agent_profile_path} has an unsupported schema")
 
     per_turn = _json(profile / "per_turn.json", None)
     per_tool = _json(profile / "per_tool.json", None)
-    if not isinstance(per_turn, list) or len(per_turn) != expected_turns:
-        failures.append(f"per_turn.json expected {expected_turns} rows")
-    if not isinstance(per_tool, list) or len(per_tool) != expected_tool_calls:
-        failures.append(f"per_tool.json expected {expected_tool_calls} rows")
+    agent_turns = agent_profile.get("turns") if has_agent_profile else None
+    agent_tools = agent_profile.get("tool_calls") if has_agent_profile else None
+    if has_agent_profile:
+        if not isinstance(agent_turns, list) or len(agent_turns) != expected_turns:
+            failures.append(f"agent_profile.json expected {expected_turns} turns")
+        if not isinstance(agent_tools, list) or len(agent_tools) != expected_tool_calls:
+            failures.append(f"agent_profile.json expected {expected_tool_calls} tool calls")
+        if isinstance(agent_turns, list):
+            for row_number, turn in enumerate(agent_turns):
+                if not isinstance(turn, dict):
+                    failures.append(f"agent_profile.json turn {row_number} must be an object")
+                    continue
+                for field in (
+                    "context_assembly_ms", "model_call_ms",
+                    "response_processing_ms", "tool_execution_ms",
+                ):
+                    if turn.get(field) is not None:
+                        try:
+                            _number(turn[field], path=agent_profile_path, field=f"turn {row_number} {field}")
+                        except OutputValidationError as exc:
+                            failures.append(str(exc))
+                if turn.get("context_status") != "measured":
+                    failures.append(f"agent_profile.json turn {row_number} has no context boundary")
+                if turn.get("model_status") != "measured":
+                    failures.append(f"agent_profile.json turn {row_number} has no model timing")
+        if isinstance(agent_tools, list):
+            for row_number, tool in enumerate(agent_tools):
+                if not isinstance(tool, dict):
+                    failures.append(f"agent_profile.json tool call {row_number} must be an object")
+                    continue
+                try:
+                    _number(tool.get("duration_ms"), path=agent_profile_path, field=f"tool call {row_number} duration_ms")
+                except OutputValidationError as exc:
+                    failures.append(str(exc))
+    else:
+        if not isinstance(per_turn, list) or len(per_turn) != expected_turns:
+            failures.append(f"per_turn.json expected {expected_turns} rows")
+        if not isinstance(per_tool, list) or len(per_tool) != expected_tool_calls:
+            failures.append(f"per_tool.json expected {expected_tool_calls} rows")
 
     phase_rows: list[dict[str, str]] = []
     phase_path = tables / "per_turn_efficiency.csv"
-    try:
-        with phase_path.open(encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            missing_columns = [column for column in PHASE_COLUMNS if column not in (reader.fieldnames or [])]
-            if missing_columns:
-                failures.append(f"per_turn_efficiency.csv missing columns: {', '.join(missing_columns)}")
-            phase_rows = list(reader)
-    except OSError:
-        failures.append("per_turn_efficiency.csv is missing")
-    if len(phase_rows) != expected_turns:
+    if not has_agent_profile:
+        try:
+            with phase_path.open(encoding="utf-8") as handle:
+                reader = csv.DictReader(handle)
+                missing_columns = [column for column in PHASE_COLUMNS if column not in (reader.fieldnames or [])]
+                if missing_columns:
+                    failures.append(f"per_turn_efficiency.csv missing columns: {', '.join(missing_columns)}")
+                phase_rows = list(reader)
+        except OSError:
+            failures.append("per_turn_efficiency.csv is missing")
+    if not has_agent_profile and len(phase_rows) != expected_turns:
         failures.append(f"per_turn_efficiency.csv expected {expected_turns} rows")
-    if phase_rows:
+    if not has_agent_profile and phase_rows:
         try:
             observed_turns = [int(float(row.get("turn") or -1)) for row in phase_rows]
         except (TypeError, ValueError):
@@ -190,7 +236,7 @@ def validate_trace_output(
 
     raw_traces = _json(shell / "traces/raw_traces.json", [])
     mock_edges = shell / "mock_edges.jsonl"
-    if not isinstance(raw_traces, list) or not raw_traces:
+    if not has_agent_profile and (not isinstance(raw_traces, list) or not raw_traces):
         failures.append("raw_traces.json is missing or empty")
     if not mock_edges.exists() or not mock_edges.read_text(encoding="utf-8").strip():
         failures.append("mock_edges.jsonl is missing or empty")
@@ -198,7 +244,12 @@ def validate_trace_output(
     cgroup_dir = shell / "prometheus/cgroup"
     cgroup_files = sorted(cgroup_dir.glob("*.csv")) if cgroup_dir.exists() else []
     cgroup_rows = {path.name: _valid_cgroup_rows(path) for path in cgroup_files}
-    _required_cgroup = {"openclaw_gateway.csv", "openshell_sandbox.csv"}
+    agent_cgroup_file = (
+        "agent_container.csv"
+        if "agent_container.csv" in cgroup_rows
+        else "openclaw_gateway.csv"
+    )
+    _required_cgroup = {agent_cgroup_file, "openshell_sandbox.csv"}
     if not _required_cgroup.issubset(set(cgroup_rows)) or any(cgroup_rows.get(name, 0) < 2 for name in _required_cgroup):
         failures.append(f"expected required cgroup series with at least two samples: {cgroup_rows}")
 
@@ -207,7 +258,11 @@ def validate_trace_output(
         failures.append("Prometheus collect_manifest.json is missing")
 
     table_evidence: dict[str, int] = {}
-    for path in [*(tables / name for name in REQUIRED_TABLES), trace_dir / "data" / backend_dir_name / "backend_calls.csv"]:
+    table_paths = [*(tables / name for name in REQUIRED_TABLES)]
+    if has_agent_profile:
+        table_paths.extend((tables / "agent_per_turn.csv", tables / "agent_per_tool.csv"))
+    table_paths.append(trace_dir / "data" / backend_dir_name / "backend_calls.csv")
+    for path in table_paths:
         try:
             with path.open(encoding="utf-8", newline="") as handle:
                 reader = csv.DictReader(handle)
@@ -216,10 +271,16 @@ def validate_trace_output(
                 table_evidence[str(path.relative_to(trace_dir))] = sum(1 for _ in reader)
         except (OSError, OutputValidationError) as exc:
             failures.append(str(exc))
-    if table_evidence.get("data/shell/profile-v2/tables/per_turn_latency.csv") != expected_turns:
-        failures.append(f"per_turn_latency.csv expected {expected_turns} rows")
-    if table_evidence.get("data/shell/profile-v2/tables/per_tool_latency.csv") != expected_tool_calls:
-        failures.append(f"per_tool_latency.csv expected {expected_tool_calls} rows")
+    if has_agent_profile:
+        if table_evidence.get("data/shell/profile-v2/tables/agent_per_turn.csv") != expected_turns:
+            failures.append(f"agent_per_turn.csv expected {expected_turns} rows")
+        if table_evidence.get("data/shell/profile-v2/tables/agent_per_tool.csv") != expected_tool_calls:
+            failures.append(f"agent_per_tool.csv expected {expected_tool_calls} rows")
+    else:
+        if table_evidence.get("data/shell/profile-v2/tables/per_turn_latency.csv") != expected_turns:
+            failures.append(f"per_turn_latency.csv expected {expected_turns} rows")
+        if table_evidence.get("data/shell/profile-v2/tables/per_tool_latency.csv") != expected_tool_calls:
+            failures.append(f"per_tool_latency.csv expected {expected_tool_calls} rows")
     if expected_backend_calls and table_evidence.get(f"data/{backend_dir_name}/backend_calls.csv", 0) < expected_backend_calls:
         failures.append(f"backend_calls.csv expected at least {expected_backend_calls} rows")
     if not table_evidence.get("data/shell/profile-v2/tables/resource_samples.csv", 0):
@@ -232,6 +293,7 @@ def validate_trace_output(
         "expected_backend_calls": expected_backend_calls,
         "observed_turns": len(per_turn) if isinstance(per_turn, list) else 0,
         "observed_tool_calls": len(per_tool) if isinstance(per_tool, list) else 0,
+        "measurement_source": "agent_native" if has_agent_profile else "jaeger",
         "cgroup_rows": cgroup_rows,
         "sandbox_lifecycle": {
             "status": (lifecycle or {}).get("status"),

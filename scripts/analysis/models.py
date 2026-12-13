@@ -11,7 +11,7 @@ REQUIRED_PER_AGENT_TABLES = (
     "stage_latency_summary.csv", "resource_samples.csv", "resource_summary.csv",
 )
 
-RESOURCE_COMPONENTS = ("openclaw_gateway", "openshell_sandbox")
+RESOURCE_COMPONENTS = ("agent_container", "openclaw_gateway", "openshell_sandbox")
 RESOURCE_METRICS = ("cpu_cores", "memory_mib")
 RESOURCE_STAT_NAMES = ("p50", "mean", "p95", "peak")
 

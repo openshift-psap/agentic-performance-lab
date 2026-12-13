@@ -144,14 +144,14 @@
         "token_env": "BENCHMARK_AGENT_TOKEN",
         // Optional: force the model name instead of taking what the probe serves.
         "model": "openclaw/perf_agent",
-        // Optional: force a wrapper: openclaw (/v1/responses) or
-        // openai-compatible (/v1/chat/completions).
+        // Optional: force an agent adapter: openclaw, openai-compatible, or hermes.
         "harness": "openclaw",
         // Optional: the Deployment, which is what allows a restart or a model rebind.
         "deployment": "their-agent",
         // Optional: the Service in front of it; defaults to the deployment name.
         "service": "their-agent",
-        // Optional: the agent port; defaults to 18790.
+        // Optional: the API port; defaults to the adapter's port (18790 for
+        // OpenClaw and 8642 for Hermes).
         "port": 18790,
         // Optional: the sandbox workspace.  Before the queue starts, the run checks
         // it against the trace it will receive (SWE: task image + base commit) and
@@ -161,6 +161,9 @@
         "pod_selector": "app=their-agent",
         // Optional: container inside the pod; defaults to "gateway".
         "container": "gateway",
+        // Optional: absolute observer JSONL path in the agent container.
+        // Currently Hermes is supported; output is filtered to this replay's sessions.
+        "telemetry_file": null,
         // Optional: Jaeger service name for its traces; defaults to openclaw-gateway-shell.
         "jaeger_service": "openclaw-gateway-shell",
         // Optional: none (measure its current model; the default), forbid (refuse
@@ -199,8 +202,8 @@
       "limit": 4,
       // true: reach each agent through a port-forward and identify it with one tiny request.
       "probe": true,
-      // null (or "auto"): take the wrapper the probe names; or force openclaw /
-      // openai-compatible.
+      // null (or "auto"): take the adapter the probe names; or force
+      // openclaw, openai-compatible, or hermes.
       "harness": null,
       // null: the wrapper's default model if served, else the first one listed.
       "model": null,

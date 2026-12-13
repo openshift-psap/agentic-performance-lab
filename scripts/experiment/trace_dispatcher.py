@@ -368,6 +368,15 @@ class TraceDispatcher:
                 expected_cgroup_quota=self.experiment.tool_cgroup_quota,
                 pod_selector=attached.pod_selector if attached else None,
                 gateway_container=attached.container if attached else "gateway",
+                agent_component=(
+                    "agent_container"
+                    if attached and attached.harness != "openclaw"
+                    else "openclaw_gateway"
+                ),
+                agent_harness=attached.harness if attached else None,
+                agent_telemetry_file=(
+                    attached.telemetry_file if attached else None
+                ),
                 otel_service=(
                     attached.jaeger_service if attached else "openclaw-gateway-shell"
                 ),
@@ -375,21 +384,7 @@ class TraceDispatcher:
                 swe_staged_run_key=item.get("swe_staged_run_key", ""),
             )
 
-        try:
-            collect()
-        except Exception as exc:  # noqa: BLE001
-            message = str(exc).lower()
-            if not any(
-                token in message
-                for token in ("jaeger", "connection refused", "urlopen error")
-            ):
-                raise
-            LOG.warning(
-                "Jaeger collection failed; restoring the owned port-forward: %s", exc
-            )
-            with self._jaeger_io_lock:
-                self.jaeger.ensure(force=True)
-            collect()
+        collect()
 
     def _record_attempt(self, record: dict[str, Any]) -> None:
         with self._errors_lock:

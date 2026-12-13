@@ -494,6 +494,37 @@ def _trace_job_driver_args(tmp_path, session):
     return job["spec"]["template"]["spec"]["containers"][0]["args"]
 
 
+def test_trace_job_resource_names_fit_the_label_value_limit(tmp_path, monkeypatch):
+    from experiment import trace_manager
+
+    monkeypatch.setattr(trace_manager, "RESOURCE_PREFIX", "trace-replay")
+    cluster = _RecordingTraceCluster()
+    item = {
+        "workload": "customer_support_ops",
+        "index": 0,
+        "session": {"session_id": "trace-name-fixture"},
+    }
+
+    create_trace_job(
+        cluster,
+        item,
+        "trace-replay-hermes",
+        tmp_path,
+        "agentic-performance-lab",
+        "results-930647-85e8f5",
+        attempt=2,
+        prewarm_requested=False,
+    )
+
+    job_name = cluster.jobs[0]["metadata"]["name"]
+    corpus_name = cluster.configmaps[0]["metadata"]["name"]
+    assert job_name.startswith("trace-replay-")
+    assert corpus_name.startswith("trace-replay-")
+    assert job_name.endswith("-r2")
+    assert len(job_name) <= 63
+    assert len(corpus_name) <= 63
+
+
 def _multi_segment_corpus(path: Path, client_events: list[dict] | None) -> Path:
     session = {
         "session_id": "needs-boundary",

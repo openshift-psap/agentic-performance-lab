@@ -33,6 +33,7 @@ DELAY_PROFILES: dict[str, tuple[float, float]] = {
 }
 
 DEFAULT_PROFILE = "rhaiis"
+HERMES_REPLAY_TOOL_NAME = "mcp__trace_replay__execute_recorded_tool"
 
 PREFILL_PER_TOKEN_MS = float(os.environ.get("MOCK_PREFILL_PER_TOKEN_MS", "0.0972"))
 PREFILL_REF_TOKENS = int(os.environ.get("MOCK_PREFILL_REF_TOKENS", "117"))
@@ -590,17 +591,59 @@ class ReplayIndex:
             self._warmup_done.clear()
             self.stats = {"requests": 0, "hits": 0, "misses": 0, "bytes_in": 0}
 
-    def tool_result(self, session_id: str, turn_idx: int, call_idx: int) -> str:
+    def tool_result(self, session_id: str, turn_idx: int, call_idx: int) -> str | None:
         session = self.by_id.get(session_id)
         if not session:
-            return ""
+            return None
         turns = session.get("turns") or []
-        if turn_idx >= len(turns):
-            return ""
+        if turn_idx < 0 or turn_idx >= len(turns):
+            return None
         tool_calls = turns[turn_idx].get("tool_calls") or []
-        if call_idx >= len(tool_calls):
-            return ""
+        if call_idx < 0 or call_idx >= len(tool_calls):
+            return None
         return str(tool_calls[call_idx].get("recorded_result") or "")
+
+    def tool_call(self, session_id: str, turn_idx: int, call_idx: int) -> dict[str, Any] | None:
+        """Return the run corpus's trusted inputs for one recorded tool call."""
+        session = self.by_id.get(session_id)
+        if not session:
+            return None
+        turns = session.get("turns") or []
+        if turn_idx < 0 or turn_idx >= len(turns):
+            return None
+        tool_calls = turns[turn_idx].get("tool_calls") or []
+        if call_idx < 0 or call_idx >= len(tool_calls):
+            return None
+        tool_call = tool_calls[call_idx]
+        arguments = tool_call.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            return None
+        source_turn_index = turns[turn_idx].get("index")
+        if (
+            not isinstance(source_turn_index, int)
+            or isinstance(source_turn_index, bool)
+            or source_turn_index < 0
+        ):
+            source_turn_index = turn_idx
+        recorded_result = tool_call.get("recorded_result")
+        result_bytes = (
+            len(recorded_result.encode("utf-8"))
+            if isinstance(recorded_result, str)
+            else None
+        )
+        return {
+            "session_id": session_id,
+            "workload": str(session.get("workload") or ""),
+            "benchmark": str(
+                session.get("benchmark") or session.get("workload_profile") or ""
+            ),
+            "replay_turn": turn_idx,
+            "turn": source_turn_index,
+            "call": call_idx,
+            "tool": str(tool_call.get("name") or ""),
+            "arguments": arguments,
+            "recorded_result_bytes": result_bytes,
+        }
 
 
 # --------------------------------------------------------------------------- #
@@ -687,13 +730,27 @@ def reasoning_stream(n_tokens: int) -> list[str]:
 
 def openai_tool_calls(
     raw: list[dict[str, Any]], *, trace_id: str = "", run_key: str = "",
+    hermes_replay: bool = False, session_id: str = "", turn_seq: int = 0,
 ) -> list[dict[str, Any]]:
     encoded = []
     to_sandbox = os.environ.get("MAP_TOOLS_TO_SANDBOX", "") == "1"
     for index, item in enumerate(raw):
         arguments: Any = item.get("arguments") or {}
         name = item.get("name") or "true"
-        if to_sandbox:
+        if hermes_replay:
+            name = HERMES_REPLAY_TOOL_NAME
+            mcp_arguments: dict[str, object] = {
+                "session_id": session_id,
+                "turn": turn_seq,
+                "call": index,
+                "recorded_tool_name": str(item.get("name") or "unknown"),
+            }
+            if trace_id:
+                mcp_arguments["trace_id"] = trace_id
+            if run_key:
+                mcp_arguments["run_key"] = run_key
+            arguments = json.dumps(mcp_arguments)
+        elif to_sandbox:
             name = "exec"
             if item.get("swe_original_command"):
                 arguments = json.dumps({"command": str(item["swe_original_command"])})
@@ -715,7 +772,29 @@ def openai_tool_calls(
     return encoded
 
 
-def _assistant_content(replay: dict[str, Any]) -> str:
+def _is_hermes_replay(payload: dict[str, Any]) -> bool:
+    """Identify Hermes adapter traffic without relying on a mutable model name."""
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and "REPLAY_HARNESS=hermes" in content:
+            return True
+        if isinstance(content, list):
+            for part in content:
+                if (
+                    isinstance(part, dict)
+                    and isinstance(part.get("text"), str)
+                    and "REPLAY_HARNESS=hermes" in part["text"]
+                ):
+                    return True
+    return False
+
+
+def _assistant_content(replay: dict[str, Any], *, hermes_replay: bool = False) -> str:
     """Return content that is safe alongside structured OpenAI tool calls.
 
     The corpus preserves the original provider's tool-call markup in the
@@ -726,14 +805,33 @@ def _assistant_content(replay: dict[str, Any]) -> str:
     Structured tool calls must therefore be the only assistant payload on a
     tool-bearing turn.
     """
-    if os.environ.get("MAP_TOOLS_TO_SANDBOX", "") == "1" and replay.get("tool_calls"):
+    if (
+        (os.environ.get("MAP_TOOLS_TO_SANDBOX", "") == "1" or hermes_replay)
+        and replay.get("tool_calls")
+    ):
         return ""
     return str(replay.get("content") or "")
 
 
-def chat_completion(replay: dict[str, Any], model: str) -> dict[str, Any]:
-    tool_calls = openai_tool_calls(replay.get("tool_calls") or [])
-    message: dict[str, Any] = {"role": "assistant", "content": _assistant_content(replay)}
+def chat_completion(
+    replay: dict[str, Any],
+    model: str,
+    *,
+    hermes_replay: bool = False,
+    trace_id: str = "",
+) -> dict[str, Any]:
+    tool_calls = openai_tool_calls(
+        replay.get("tool_calls") or [],
+        trace_id=trace_id,
+        run_key=str(replay.get("replay_run_key") or ""),
+        hermes_replay=hermes_replay,
+        session_id=str(replay.get("session_id") or ""),
+        turn_seq=int(replay.get("turn_seq") or 0),
+    )
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": _assistant_content(replay, hermes_replay=hermes_replay),
+    }
     finish = "stop"
     if tool_calls:
         message["tool_calls"] = tool_calls
@@ -817,13 +915,16 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             self.wfile.flush()
 
         # -- streaming response with edge recording ---------------------------
-        def _sse(self, replay: dict[str, Any], model: str, traceparent: str, t_recv_ns: int, t_recv_wall_ns: int, payload: dict[str, Any], t_body_read_ns: int, t_body_read_wall_ns: int) -> None:
-            content = _assistant_content(replay)
+        def _sse(self, replay: dict[str, Any], model: str, traceparent: str, t_recv_ns: int, t_recv_wall_ns: int, payload: dict[str, Any], t_body_read_ns: int, t_body_read_wall_ns: int, *, hermes_replay: bool = False) -> None:
+            content = _assistant_content(replay, hermes_replay=hermes_replay)
             parsed_parent = parse_traceparent(traceparent)
             tool_calls_raw = openai_tool_calls(
                 replay.get("tool_calls") or [],
                 trace_id=parsed_parent[0] if parsed_parent else "",
                 run_key=str(replay.get("replay_run_key") or ""),
+                hermes_replay=hermes_replay,
+                session_id=str(replay.get("session_id") or ""),
+                turn_seq=int(replay.get("turn_seq") or 0),
             )
             if os.environ.get("SINGLE_TURN_MODE", "") == "1":
                 tool_calls_raw = []
@@ -1033,6 +1134,7 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 "parent_span_id": parent_span_id,
                 "session_id": replay.get("session_id"),
                 "turn_seq": replay.get("turn_seq"),
+                "replay_run_key": str(replay.get("replay_run_key") or ""),
                 "request_seq": next_request_seq(),
                 # single-clock edge timestamps (monotonic ns) + wall anchor
                 "t_recv_ns": t_recv_ns,
@@ -1121,17 +1223,42 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
                 return
             if path == "/v1/tool-result":
                 qs = parse_qs(urlparse(self.path).query)
+                try:
+                    turn_index = int((qs.get("turn") or [""])[0])
+                    call_index = int((qs.get("call") or [""])[0])
+                except ValueError:
+                    self._send(400, {"error": "turn and call must be integers"})
+                    return
                 result = index.tool_result(
                     (qs.get("session_id") or [""])[0],
-                    int((qs.get("turn") or ["0"])[0]),
-                    int((qs.get("call") or ["0"])[0]),
+                    turn_index,
+                    call_index,
                 )
+                if result is None:
+                    self._send(404, {"error": "recorded tool result was not found"})
+                    return
                 body = result.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if path == "/v1/tool-call":
+                qs = parse_qs(urlparse(self.path).query)
+                session_id = (qs.get("session_id") or [""])[0]
+                tool_name = (qs.get("tool_name") or [""])[0]
+                try:
+                    turn_index = int((qs.get("turn") or [""])[0])
+                    call_index = int((qs.get("call") or [""])[0])
+                except ValueError:
+                    self._send(400, {"error": "turn and call must be integers"})
+                    return
+                tool_call = index.tool_call(session_id, turn_index, call_index)
+                if tool_call is None or tool_call["tool"] != tool_name:
+                    self._send(404, {"error": "recorded tool call was not found"})
+                    return
+                self._send(200, tool_call)
                 return
             self._send(404, {"error": "not found"})
 
@@ -1154,13 +1281,20 @@ def make_handler(index: ReplayIndex, recorder: EdgeRecorder, *, mode: str, timin
             _tp = parse_traceparent(traceparent)
             replay = index.resolve(payload, mode=mode, trace_id=(_tp[0] if _tp else None))
             model = str(payload.get("model") or "replay")
+            hermes_replay = _is_hermes_replay(payload)
 
             if path in {"/v1/chat/completions", "/chat/completions"}:
                 if payload.get("stream"):
                     self._sse(replay, model, traceparent, t_recv_ns, t_recv_wall_ns,
-                              payload, t_body_read_ns, t_body_read_wall_ns)
+                              payload, t_body_read_ns, t_body_read_wall_ns,
+                              hermes_replay=hermes_replay)
                     return
-                body = chat_completion(replay, model)
+                body = chat_completion(
+                    replay,
+                    model,
+                    hermes_replay=hermes_replay,
+                    trace_id=_tp[0] if _tp else "",
+                )
                 self._send(200, body)
                 t_end_ns = time.perf_counter_ns()
                 self._record_and_span(

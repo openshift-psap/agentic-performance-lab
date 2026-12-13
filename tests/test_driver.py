@@ -1,8 +1,18 @@
 import json
 from io import BytesIO
 
+import pytest
+
 from trace_replay_sim import driver
 from trace_replay_sim.driver import RequestResult, drive_client_turns
+
+
+def test_driver_cli_lists_registered_harnesses(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        driver.main(["--help"])
+
+    assert exit_info.value.code == 0
+    assert "{openclaw,openai-compatible,hermes}" in capsys.readouterr().out
 
 
 def test_driver_ttft_uses_first_streamed_token_and_request_start(monkeypatch):
@@ -22,6 +32,39 @@ def test_driver_ttft_uses_first_streamed_token_and_request_start(monkeypatch):
     assert first_ns == 1_100_000_000
     assert events == 2
     assert phases["last_event_ns"] == 1_900_000_000
+
+
+def test_run_one_records_replay_run_key_from_prompt(monkeypatch):
+    class SuccessfulResponse(BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+    monkeypatch.setattr(
+        driver.urllib.request,
+        "urlopen",
+        lambda request, timeout: SuccessfulResponse(b'{"choices":[]}'),
+    )
+    replay_run_key = "c" * 32
+
+    result = driver.run_one(
+        {"session_id": "s1"},
+        layer="mock-direct",
+        url="http://mock.invalid",
+        model="replay",
+        token="",
+        timeout=1.0,
+        stream=False,
+        export_spans=False,
+        prompt_override=f"REPLAY_RUN_KEY={replay_run_key}\nrun this trace",
+    )
+
+    assert result.ok
+    assert result.replay_run_key == replay_run_key
 
 
 def _result(**overrides):

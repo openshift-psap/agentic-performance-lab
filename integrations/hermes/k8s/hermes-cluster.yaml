@@ -1,0 +1,415 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trace-replay-hermes
+  labels:
+    app: trace-replay-hermes
+    app.kubernetes.io/part-of: agentic-performance-lab
+    managed-by: trace-replay-experiment
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: trace-replay-hermes
+  template:
+    metadata:
+      labels:
+        app: trace-replay-hermes
+        app.kubernetes.io/part-of: agentic-performance-lab
+        managed-by: trace-replay-experiment
+    spec:
+      serviceAccountName: default
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+      terminationGracePeriodSeconds: 30
+      initContainers:
+        - name: seed-replay-config
+          image: localhost/agentic-performance-lab-hermes:local
+          command: ["/bin/sh", "-ec"]
+          args: ["cp /config/config.yaml /data/config.yaml"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 200m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+          volumeMounts:
+            - name: config-source
+              mountPath: /config
+              readOnly: true
+            - name: hermes-data
+              mountPath: /data
+        - name: install-openshell-cli
+          image: localhost/agentic-performance-lab-hermes:local
+          command: ["python3", "/opt/hermes-bridge/install_openshell_cli.py"]
+          env:
+            - name: OPENSHELL_CLI
+              value: /opt/openshell/bin/openshell
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 512Mi
+          volumeMounts:
+            - name: hermes-bridge
+              mountPath: /opt/hermes-bridge
+              readOnly: true
+            - name: openshell-bin
+              mountPath: /opt/openshell
+        - name: configure-openshell
+          image: localhost/agentic-performance-lab-hermes:local
+          command: ["python3", "/opt/hermes-bridge/configure_openshell.py"]
+          env:
+            - name: HOME
+              value: /opt/data
+            - name: OPENSHELL_CLI
+              value: /opt/openshell/bin/openshell
+            - name: OPENSHELL_MTLS_DIR
+              value: /openshell-mtls
+            - name: OPENSHELL_GATEWAY_ENDPOINT
+              value: https://openshell.openshell.svc.cluster.local:8080
+            - name: OPENSHELL_WORKSPACE
+              value: trace-replay
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+          volumeMounts:
+            - name: hermes-bridge
+              mountPath: /opt/hermes-bridge
+              readOnly: true
+            - name: openshell-bin
+              mountPath: /opt/openshell
+              readOnly: true
+            - name: hermes-data
+              mountPath: /opt/data
+            - name: openshell-mtls
+              mountPath: /openshell-mtls
+              readOnly: true
+        - name: prepare-openshell-sandbox
+          image: localhost/agentic-performance-lab-hermes:local
+          command: ["python3", "/opt/hermes-bridge/openshell_runtime.py"]
+          env:
+            - name: HOME
+              value: /opt/data
+            - name: TRACE_REPLAY_CONFIG_FILE
+              value: /opt/data/config.yaml
+            - name: OPENSHELL_CLI
+              value: /opt/openshell/bin/openshell
+            - name: OPENSHELL_WORKSPACE
+              value: trace-replay
+            - name: TRACE_REPLAY_SANDBOX_NAME
+              value: trace-replay
+            - name: TRACE_REPLAY_WORKSPACE_PVC
+              value: trace-replay-workspace-pvc
+            - name: TRACE_REPLAY_NODE
+              value: replace-with-target-node
+            - name: TRACE_REPLAY_RESOURCE_PREFIX
+              value: trace-replay
+            - name: TRACE_REPLAY_NAMESPACE
+              value: agentic-performance-lab
+            - name: TRACE_REPLAY_WORKLOAD
+              value: customer_support_ops
+            - name: TRACE_REPLAY_BENCHMARK
+              value: tau2_airline
+            - name: TRACE_REPLAY_BACKEND_SERVICE
+              value: trace-replay-tau2-backend
+            - name: TRACE_REPLAY_BACKEND_PORT
+              value: "8094"
+            - name: TRACE_REPLAY_SANDBOX_CPU
+              value: 500m
+            - name: TRACE_REPLAY_SANDBOX_MEMORY
+              value: 512Mi
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 512Mi
+          volumeMounts:
+            - name: hermes-bridge
+              mountPath: /opt/hermes-bridge
+              readOnly: true
+            - name: openshell-bin
+              mountPath: /opt/openshell
+              readOnly: true
+            - name: hermes-data
+              mountPath: /opt/data
+      containers:
+        - name: gateway
+          image: localhost/agentic-performance-lab-hermes:local
+          imagePullPolicy: IfNotPresent
+          # Restricted OpenShift assigns a random UID; upstream s6 bootstrap requires root.
+          command: ["/opt/hermes/.venv/bin/hermes"]
+          args: ["gateway", "run", "--no-supervise"]
+          env:
+            - name: API_SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: trace-replay-hermes-api
+                  key: api-server-key
+            - name: HOME
+              value: /opt/data
+            - name: TRACE_REPLAY_CONFIG_FILE
+              value: /opt/data/config.yaml
+            - name: OPENSHELL_CLI
+              value: /opt/openshell/bin/openshell
+            - name: OPENSHELL_WORKSPACE
+              value: trace-replay
+            - name: TRACE_REPLAY_SANDBOX_NAME
+              value: trace-replay
+            - name: TRACE_REPLAY_WORKSPACE_PVC
+              value: trace-replay-workspace-pvc
+            - name: TRACE_REPLAY_NODE
+              value: replace-with-target-node
+            - name: TRACE_REPLAY_RESOURCE_PREFIX
+              value: trace-replay
+            - name: TRACE_REPLAY_NAMESPACE
+              value: agentic-performance-lab
+            - name: TRACE_REPLAY_WORKLOAD
+              value: customer_support_ops
+            - name: TRACE_REPLAY_BENCHMARK
+              value: tau2_airline
+            - name: TRACE_REPLAY_BACKEND_SERVICE
+              value: trace-replay-tau2-backend
+            - name: TRACE_REPLAY_BACKEND_PORT
+              value: "8094"
+          ports:
+            - name: http
+              containerPort: 8642
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+              scheme: HTTP
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 12
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+              ephemeral-storage: 512Mi
+            limits:
+              cpu: "1"
+              memory: 4Gi
+              ephemeral-storage: 3Gi
+          volumeMounts:
+            - name: hermes-data
+              mountPath: /opt/data
+            - name: hermes-bridge
+              mountPath: /opt/hermes-bridge
+              readOnly: true
+            - name: openshell-bin
+              mountPath: /opt/openshell
+              readOnly: true
+      volumes:
+        - name: config-source
+          configMap:
+            name: trace-replay-hermes-config
+        - name: hermes-bridge
+          configMap:
+            name: trace-replay-hermes-config
+        - name: openshell-mtls
+          secret:
+            secretName: openshell-client-tls
+            defaultMode: 0440
+        - name: openshell-bin
+          emptyDir:
+            sizeLimit: 128Mi
+        - name: hermes-data
+          emptyDir:
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trace-replay-hermes
+  labels:
+    app: trace-replay-hermes
+    app.kubernetes.io/part-of: agentic-performance-lab
+    managed-by: trace-replay-experiment
+spec:
+  selector:
+    app: trace-replay-hermes
+  ports:
+    - name: http
+      port: 8642
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trace-replay-mock-llm
+  labels:
+    app: trace-replay-mock-llm
+    app.kubernetes.io/part-of: agentic-performance-lab
+    managed-by: trace-replay-experiment
+    run: trace-replay
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: trace-replay-mock-llm
+  template:
+    metadata:
+      labels:
+        app: trace-replay-mock-llm
+        app.kubernetes.io/part-of: agentic-performance-lab
+        managed-by: trace-replay-experiment
+        run: trace-replay
+    spec:
+      containers:
+        - name: mock-llm
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: ["python", "/app/mock_llm.py"]
+          env:
+            - name: MOCK_LLM_HOST
+              value: 0.0.0.0
+            - name: MOCK_LLM_PORT
+              value: "8080"
+            - name: REPLAY_CORPUS
+              value: /data/corpus
+            - name: REPLAY_MODE
+              value: turns
+            - name: REPLAY_TIMING
+              value: humaneval-vllm-c1
+            - name: MOCK_REASONING_TOKENS
+              value: "0"
+            - name: MOCK_REASONING_MODE
+              value: think_tags
+            - name: MOCK_PREFILL_SCALING
+              value: "1"
+            - name: MAP_TOOLS_TO_SANDBOX
+              value: "1"
+            - name: MOCK_EDGES_PATH
+              value: /edges/mock_edges.jsonl
+            - name: OTLP_ENDPOINT
+              value: http://trace-replay-jaeger.agentic-performance-lab.svc.cluster.local:4318
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+              ephemeral-storage: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+              ephemeral-storage: 1Gi
+          volumeMounts:
+            - name: src
+              mountPath: /app
+              readOnly: true
+            - name: corpus
+              mountPath: /data
+              readOnly: true
+            - name: edges
+              mountPath: /edges
+      volumes:
+        - name: src
+          configMap:
+            name: trace-replay-mock-src
+        - name: corpus
+          configMap:
+            name: trace-replay-corpus
+        - name: edges
+          emptyDir:
+            sizeLimit: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trace-replay-jaeger
+  labels:
+    app: trace-replay-jaeger
+    app.kubernetes.io/part-of: agentic-performance-lab
+    managed-by: trace-replay-experiment
+    run: trace-replay
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: trace-replay-jaeger
+  template:
+    metadata:
+      labels:
+        app: trace-replay-jaeger
+        app.kubernetes.io/part-of: agentic-performance-lab
+        managed-by: trace-replay-experiment
+        run: trace-replay
+    spec:
+      containers:
+        - name: jaeger
+          image: jaegertracing/all-in-one:1.57
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: COLLECTOR_OTLP_ENABLED
+              value: "true"
+          ports:
+            - name: ui
+              containerPort: 16686
+            - name: otlp-http
+              containerPort: 4318
+            - name: otlp-grpc
+              containerPort: 4317
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trace-replay-jaeger
+  labels:
+    app: trace-replay-jaeger
+    app.kubernetes.io/part-of: agentic-performance-lab
+    managed-by: trace-replay-experiment
+    run: trace-replay
+spec:
+  selector:
+    app: trace-replay-jaeger
+  ports:
+    - name: ui
+      port: 16686
+      targetPort: ui
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
