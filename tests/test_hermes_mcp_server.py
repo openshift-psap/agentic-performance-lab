@@ -175,29 +175,20 @@ def test_fetch_tool_call_matches_identity_and_expected_workload(monkeypatch, tmp
     ) == details
 
 
-def test_execute_workload_tool_posts_to_run_scoped_backend(monkeypatch):
+def test_execute_workload_tool_runs_backend_request_through_openshell(monkeypatch):
     monkeypatch.setenv("TRACE_REPLAY_NAMESPACE", "agentic-performance-lab")
     monkeypatch.setenv("TRACE_REPLAY_BACKEND_SERVICE", "trace-replay-tau2-backend")
     monkeypatch.setenv("TRACE_REPLAY_BACKEND_PORT", "8094")
     captured = {}
 
-    class Response:
-        def __enter__(self):
-            return self
+    class FakeOpenShellRuntime:
+        def execute_workload_backend(self, request_body):
+            captured["body"] = request_body
+            return '{"ok":true,"result":{"status":"ok"}}'
 
-        def __exit__(self, *_):
-            return False
-
-        def read(self, _limit):
-            return b'{"ok":true,"result":{"status":"ok"}}'
-
-    def fake_open(request, timeout):
-        captured["url"] = request.full_url
-        captured["body"] = json.loads(request.data)
-        captured["timeout"] = timeout
-        return Response()
-
-    monkeypatch.setattr(trace_replay_mcp_server.urllib.request, "urlopen", fake_open)
+    monkeypatch.setattr(
+        trace_replay_mcp_server, "OpenShellRuntime", FakeOpenShellRuntime
+    )
     result = trace_replay_mcp_server._execute_workload_tool(
         {
             "session_id": "session-1",
@@ -213,14 +204,35 @@ def test_execute_workload_tool_posts_to_run_scoped_backend(monkeypatch):
         run_key="b" * 32,
     )
 
-    assert captured["url"] == (
-        "http://trace-replay-tau2-backend.agentic-performance-lab.svc.cluster.local:8094/execute"
-    )
-    assert captured["timeout"] == 180
     assert captured["body"]["trace_id"] == "a" * 32
     assert captured["body"]["run_key"] == "b" * 32
     assert captured["body"]["recorded_result_bytes"] == 12
     assert result == '{"status": "ok"}'
+
+
+def test_execute_workload_tool_fails_when_openshell_is_unavailable(monkeypatch):
+    class UnavailableOpenShellRuntime:
+        def execute_workload_backend(self, _request_body):
+            raise openshell_runtime.OpenShellRuntimeError("sandbox is stopped")
+
+    monkeypatch.setattr(
+        trace_replay_mcp_server, "OpenShellRuntime", UnavailableOpenShellRuntime
+    )
+
+    with pytest.raises(trace_replay_mcp_server.ReplayToolError, match="OpenShell sandbox"):
+        trace_replay_mcp_server._execute_workload_tool(
+            {
+                "session_id": "session-1",
+                "workload": "customer_support_ops",
+                "benchmark": "tau2",
+                "turn": 0,
+                "call": 0,
+                "tool": "lookup",
+                "arguments": {"id": 7},
+            },
+            trace_id="",
+            run_key="",
+        )
 
 
 def test_replay_mcp_config_passes_run_scoped_environment():

@@ -81,7 +81,12 @@ def test_collect_agent_telemetry_filters_sessions_and_writes_shared_profile(
     assert profile["turns"][0]["context_assembly_ms"] == 10
     assert (shell_dir / "profile-v2/tables/agent_per_turn.csv").is_file()
     assert (shell_dir / "profile-v2/tables/agent_per_tool.csv").is_file()
-    assert (shell_dir / "agent_telemetry.jsonl").read_text(encoding="utf-8") == _event_stream()
+    saved_events = [
+        json.loads(line)
+        for line in (shell_dir / "agent_telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(saved_events) == 4
+    assert {event["session_id"] for event in saved_events} == {"current-session"}
     assert cluster.calls == [
         [
             "-n",
@@ -116,6 +121,7 @@ def test_collect_agent_telemetry_fails_if_no_sessions_match(tmp_path: Path) -> N
             harness="hermes",
             shell_dir=shell_dir,
         )
+    assert not (shell_dir / "agent_telemetry.jsonl").exists()
 
 
 def test_collect_agent_telemetry_rejects_empty_configured_file(tmp_path: Path) -> None:

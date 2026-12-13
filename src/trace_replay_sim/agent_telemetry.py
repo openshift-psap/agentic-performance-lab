@@ -57,6 +57,7 @@ class TurnMeasurement:
     model_status: str
     response_status: str
     tools: tuple[ToolMeasurement, ...] = field(default_factory=tuple)
+    replay_index: int | None = None
 
 
 class AgentTelemetryAdapter(ABC):
@@ -74,12 +75,14 @@ class _ApiRequestState:
     session_id: str
     turn_id: str
     context_assembly_ms: float | None
+    request_started_ns: int
     model_started_ns: int | None
     model_call_ms: float | None = None
     model_status: str = "missing_boundary"
     response_started_ns: int | None = None
     response_processing_ms: float | None = None
     tool_started_ns: dict[str, tuple[int, str]] = field(default_factory=dict)
+    tool_call_ids: set[str] = field(default_factory=set)
     tools: list[ToolMeasurement] = field(default_factory=list)
 
 
@@ -122,10 +125,21 @@ class HermesObserverTelemetryAdapter(AgentTelemetryAdapter):
             )
             self._apply_event(state, record)
 
+        ordered_requests = sorted(
+            (
+                request
+                for state in states.values()
+                for request in state.api_requests
+            ),
+            key=lambda request: (
+                request.request_started_ns,
+                request.session_id,
+                request.turn_id,
+            ),
+        )
         return tuple(
-            self._measurement(request)
-            for _, state in sorted(states.items(), key=lambda item: item[0])
-            for request in state.api_requests
+            self._measurement(request, replay_index)
+            for replay_index, request in enumerate(ordered_requests)
         )
 
     @staticmethod
@@ -222,6 +236,7 @@ class HermesObserverTelemetryAdapter(AgentTelemetryAdapter):
                 session_id=state.session_id,
                 turn_id=api_request_id,
                 context_assembly_ms=context_duration,
+                request_started_ns=timestamp_ns,
                 model_started_ns=timestamp_ns,
             )
             state.api_requests.append(request)
@@ -256,22 +271,27 @@ class HermesObserverTelemetryAdapter(AgentTelemetryAdapter):
         if hook == "on_tool_start":
             api_request_id = self._required_id(record, "api_request_id")
             request = state.api_requests_by_id.get(api_request_id)
-            if request is None or request.response_started_ns is None:
+            if request is None or request.model_status != "measured":
                 raise AgentTelemetryError(
                     f"Hermes tool dispatch has no completed model response for {api_request_id!r}"
                 )
-            request.response_processing_ms = self._duration_ms(
-                request.response_started_ns, timestamp_ns
-            )
-            request.response_started_ns = None
-            if state.pending_response_id == api_request_id:
-                state.pending_response_id = None
-
             tool_call_id = self._required_id(record, "tool_call_id")
-            if tool_call_id in request.tool_started_ns:
+            if tool_call_id in request.tool_call_ids:
                 raise AgentTelemetryError(
                     f"duplicate Hermes tool_call_id {tool_call_id!r} in turn {state.turn_id}"
                 )
+            if request.response_started_ns is not None:
+                request.response_processing_ms = self._duration_ms(
+                    request.response_started_ns, timestamp_ns
+                )
+                request.response_started_ns = None
+                if state.pending_response_id == api_request_id:
+                    state.pending_response_id = None
+            elif request.response_processing_ms is None:
+                raise AgentTelemetryError(
+                    f"Hermes tool dispatch has no response-processing boundary for {api_request_id!r}"
+                )
+            request.tool_call_ids.add(tool_call_id)
             request.tool_started_ns[tool_call_id] = (
                 timestamp_ns,
                 str(record.get("tool_name") or "unknown"),
@@ -331,7 +351,9 @@ class HermesObserverTelemetryAdapter(AgentTelemetryAdapter):
     def _sum(values: list[float]) -> float | None:
         return round(sum(values), 3) if values else None
 
-    def _measurement(self, request: _ApiRequestState) -> TurnMeasurement:
+    def _measurement(
+        self, request: _ApiRequestState, replay_index: int
+    ) -> TurnMeasurement:
         return TurnMeasurement(
             agent="hermes",
             session_id=request.session_id,
@@ -352,16 +374,23 @@ class HermesObserverTelemetryAdapter(AgentTelemetryAdapter):
                 else "missing_boundary"
             ),
             tools=tuple(request.tools),
+            replay_index=replay_index,
         )
 
 
 def load_observer_jsonl(path: Path) -> list[dict[str, object]]:
     """Load sanitized observer rows and report malformed line numbers."""
-    rows: list[dict[str, object]] = []
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        contents = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise AgentTelemetryError(f"cannot read observer telemetry {path}: {exc}") from exc
+    return parse_observer_jsonl(contents)
+
+
+def parse_observer_jsonl(contents: str) -> list[dict[str, object]]:
+    """Parse observer records before deciding which run-scoped rows to persist."""
+    rows: list[dict[str, object]] = []
+    lines = contents.splitlines()
     for line_number, line in enumerate(lines, start=1):
         if not line.strip():
             continue
@@ -467,7 +496,7 @@ def write_agent_profile(
     tables = out.parent / "tables"
     tables.mkdir(parents=True, exist_ok=True)
     turn_fields = (
-        "agent", "session_id", "turn_id", "context_assembly_ms", "model_call_ms",
+        "agent", "session_id", "turn_id", "replay_index", "context_assembly_ms", "model_call_ms",
         "response_processing_ms", "tool_execution_ms", "tool_count", "tool_failures",
         "context_status", "model_status", "response_status",
     )

@@ -92,6 +92,56 @@ def test_hermes_observer_events_produce_common_phase_measurements() -> None:
     assert second.tool_count == 0
 
 
+def test_multiple_tools_share_one_response_boundary_and_keep_call_identity() -> None:
+    events = [
+        observer_event("pre_llm_call", 100),
+        observer_event("pre_api_request", 110, api_request_id="api-1"),
+        observer_event("post_api_request", 140, api_request_id="api-1"),
+        observer_event(
+            "on_tool_start", 145, api_request_id="api-1", tool_call_id="tool-1",
+            tool_name="lookup",
+        ),
+        observer_event(
+            "on_tool_start", 146, api_request_id="api-1", tool_call_id="tool-2",
+            tool_name="update",
+        ),
+        observer_event(
+            "post_tool_call", 170, api_request_id="api-1", tool_call_id="tool-2",
+            tool_name="update", duration_ms=20, status="ok",
+        ),
+        observer_event(
+            "post_tool_call", 180, api_request_id="api-1", tool_call_id="tool-1",
+            tool_name="lookup", duration_ms=30, status="ok",
+        ),
+        observer_event("post_llm_call", 190),
+    ]
+
+    (measurement,) = HermesObserverTelemetryAdapter().normalize(events)
+
+    assert measurement.response_processing_ms == 5
+    assert measurement.tool_count == 2
+    assert {tool.tool_call_id for tool in measurement.tools} == {"tool-1", "tool-2"}
+    assert measurement.tool_execution_ms == 50
+
+
+def test_hermes_measurements_keep_replay_order_when_turn_ids_sort_differently() -> None:
+    events = [
+        observer_event("pre_llm_call", 100, turn_id="turn-2"),
+        observer_event("pre_api_request", 110, turn_id="turn-2", api_request_id="api-2"),
+        observer_event("post_api_request", 120, turn_id="turn-2", api_request_id="api-2"),
+        observer_event("post_llm_call", 125, turn_id="turn-2"),
+        observer_event("pre_llm_call", 200, turn_id="turn-10"),
+        observer_event("pre_api_request", 210, turn_id="turn-10", api_request_id="api-10"),
+        observer_event("post_api_request", 220, turn_id="turn-10", api_request_id="api-10"),
+        observer_event("post_llm_call", 225, turn_id="turn-10"),
+    ]
+
+    measurements = HermesObserverTelemetryAdapter().normalize(events)
+
+    assert [measurement.turn_id for measurement in measurements] == ["api-2", "api-10"]
+    assert [measurement.replay_index for measurement in measurements] == [0, 1]
+
+
 def test_hermes_observer_adapter_requires_api_request_identity() -> None:
     events = [
         observer_event("pre_llm_call", 100),

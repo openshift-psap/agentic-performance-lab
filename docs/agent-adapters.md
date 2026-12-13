@@ -40,9 +40,9 @@ For automatic collection during an attached-agent run, set the manifest's
 `TRACE_REPLAY_TELEMETRY_FILE` inside the Hermes pod. The collector reads that
 file after the replay, keeps only events whose session IDs appear in the
 driver's `requests.jsonl`, and writes the normalized profile to
-`data/shell/profile-v2/agent_profile.json`. It also preserves the source stream
-at `data/shell/agent_telemetry.jsonl`. If `telemetry_file` is omitted, this
-collection step is skipped.
+`data/shell/profile-v2/agent_profile.json`. It preserves only those run-matched
+source events at `data/shell/agent_telemetry.jsonl`. If `telemetry_file` is
+omitted, this collection step is skipped.
 
 This artifact supplements Jaeger when spans are available. When a valid
 agent-native profile is collected, an empty Jaeger result does not prevent the
@@ -84,6 +84,18 @@ The normalizer measures these intervals:
 - `tool_execution_ms`: the Hermes observer's per-tool duration, with status and
   tool name preserved in the tool-call output. The turn value sums individual
   calls, so parallel tool calls can make it larger than their wall-clock phase.
+
+Normalized turns are sorted by provider-request start timestamp, not by the
+agent-generated request ID. The exported `replay_index` carries that order into
+the combined per-turn CSV's `replay_index` and `turn` columns and its five-turn
+buckets.
+
+Each saved workload tool request is dispatched with `openshell sandbox exec`.
+The backend HTTP request is made by a helper process inside the OpenShell
+sandbox. The run-specific policy permits that helper's Python interpreter to
+send `POST /execute` only to the selected backend Service. A sandbox or command
+failure fails the Hermes tool call; the bridge never falls back to a direct
+backend request from the Hermes pod.
 
 Events are correlated by the run-scoped Hermes session ID, enclosing turn ID,
 API request ID, and tool call ID. The output profile retains the API request ID

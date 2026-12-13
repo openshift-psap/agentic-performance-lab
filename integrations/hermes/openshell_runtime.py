@@ -8,18 +8,49 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Mapping
 from urllib.parse import urlsplit
 
 CONFIG_PATH = Path(os.environ.get("TRACE_REPLAY_CONFIG_FILE", "/opt/data/config.yaml"))
 OPEN_SHELL_CLI = os.environ.get("OPENSHELL_CLI", "/opt/openshell/bin/openshell")
 MAX_OPENSHELL_NAME_LENGTH = 19
 WORKSPACE_VOLUME_NAME = "trace-replay-workspace"
+DEFAULT_SANDBOX_IMAGE = "localhost/agentic-performance-lab-hermes-sandbox:local"
+SANDBOX_PYTHON = "/usr/local/bin/python3.12"
+SANDBOX_BACKEND_EXECUTOR = "/usr/local/lib/trace-replay/execute_backend_request.py"
+SANDBOX_POLICY_PATH = Path("/opt/data/trace-replay/openshell-policy.json")
+BACKEND_REQUEST_TIMEOUT_SECONDS = 180
+BACKEND_EXECUTION_TIMEOUT_SECONDS = 240
 _DNS_LABEL_PATTERN = re.compile(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?\Z")
 _RUN_SERVICE_TOKEN_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 
 
 class OpenShellRuntimeError(RuntimeError):
     """OpenShell could not prepare or execute this replay's sandbox."""
+
+
+def workload_backend_url() -> str:
+    """Build the configured in-cluster workload backend endpoint."""
+    namespace = os.environ.get("TRACE_REPLAY_NAMESPACE", "").strip()
+    service = os.environ.get("TRACE_REPLAY_BACKEND_SERVICE", "").strip()
+    port_text = os.environ.get("TRACE_REPLAY_BACKEND_PORT", "").strip()
+    if (
+        not _DNS_LABEL_PATTERN.fullmatch(namespace)
+        or not _DNS_LABEL_PATTERN.fullmatch(service)
+    ):
+        raise OpenShellRuntimeError("run-scoped workload backend Service is not configured")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise OpenShellRuntimeError(
+            "TRACE_REPLAY_BACKEND_PORT must be an integer"
+        ) from exc
+    if not 1 <= port <= 65535:
+        raise OpenShellRuntimeError(
+            "TRACE_REPLAY_BACKEND_PORT must be between 1 and 65535"
+        )
+    host = f"{service}.{namespace}.svc.cluster.local"
+    return f"http://{host}:{port}/execute"
 
 
 def _load_yaml_configuration(text: str) -> object:
@@ -106,7 +137,7 @@ def active_mock_base_url() -> str | None:
 
 
 class OpenShellRuntime:
-    """Run a fixed, harmless probe in the sandbox bound to this replay."""
+    """Manage sandbox creation and tool execution for one replay run."""
 
     def __init__(self) -> None:
         self.workspace = self._required_environment("OPENSHELL_WORKSPACE")
@@ -115,6 +146,14 @@ class OpenShellRuntime:
         self.target_node = self._required_environment("TRACE_REPLAY_NODE")
         self.resource_prefix = self._required_environment("TRACE_REPLAY_RESOURCE_PREFIX")
         self._required_environment("TRACE_REPLAY_NAMESPACE")
+        self.sandbox_image = os.environ.get(
+            "TRACE_REPLAY_SANDBOX_IMAGE", DEFAULT_SANDBOX_IMAGE
+        ).strip()
+        if not self.sandbox_image:
+            raise OpenShellRuntimeError("TRACE_REPLAY_SANDBOX_IMAGE is empty")
+        self.policy_path = Path(
+            os.environ.get("TRACE_REPLAY_OPENSHELL_POLICY_FILE", str(SANDBOX_POLICY_PATH))
+        )
         for name, value in (
             ("OPENSHELL_WORKSPACE", self.workspace),
             ("TRACE_REPLAY_SANDBOX_NAME", self.sandbox_name),
@@ -145,11 +184,73 @@ class OpenShellRuntime:
                 "sandbox",
                 "exec",
                 self.sandbox_name,
+                "--no-tty",
+                "--no-login-shell",
                 "--",
                 "true",
             ],
             timeout_seconds=60,
         )
+
+    def execute_workload_backend(self, request_body: Mapping[str, object]) -> str:
+        """Send one backend request from a process running inside this sandbox."""
+        backend_url = workload_backend_url()
+        arguments = [
+            "--workspace",
+            self.workspace,
+            "sandbox",
+            "exec",
+            self.sandbox_name,
+            "--no-tty",
+            "--no-login-shell",
+            "--timeout",
+            str(BACKEND_EXECUTION_TIMEOUT_SECONDS),
+            "--env",
+            f"TRACE_REPLAY_BACKEND_URL={backend_url}",
+            "--",
+            SANDBOX_PYTHON,
+            SANDBOX_BACKEND_EXECUTOR,
+        ]
+        result = self._run_cli(
+            arguments,
+            timeout_seconds=BACKEND_EXECUTION_TIMEOUT_SECONDS + 30,
+            input_text=json.dumps(request_body, separators=(",", ":")),
+        )
+        return result.stdout
+
+    def _write_sandbox_policy(self) -> Path:
+        endpoint = urlsplit(workload_backend_url())
+        if endpoint.hostname is None or endpoint.port is None:
+            raise OpenShellRuntimeError("workload backend URL has no host or port")
+        policy = {
+            "version": 1,
+            "network_policies": {
+                "trace_replay_workload_backend": {
+                    "name": "trace-replay-workload-backend",
+                    "endpoints": [
+                        {
+                            "host": endpoint.hostname,
+                            "port": endpoint.port,
+                            "protocol": "rest",
+                            "enforcement": "enforce",
+                            "rules": [
+                                {"allow": {"method": "POST", "path": "/execute"}}
+                            ],
+                        }
+                    ],
+                    "binaries": [{"path": SANDBOX_PYTHON}],
+                }
+            },
+        }
+        try:
+            self.policy_path.parent.mkdir(parents=True, exist_ok=True)
+            self.policy_path.write_text(json.dumps(policy, indent=2), encoding="utf-8")
+            self.policy_path.chmod(0o600)
+        except OSError as exc:
+            raise OpenShellRuntimeError(
+                f"cannot write the OpenShell workload policy to {self.policy_path}"
+            ) from exc
+        return self.policy_path
 
     def _create_sandbox(self) -> None:
         driver_configuration = {
@@ -179,6 +280,7 @@ class OpenShellRuntime:
                 },
             }
         }
+        policy_path = self._write_sandbox_policy()
         self._run_cli(
             [
                 "--workspace",
@@ -188,9 +290,9 @@ class OpenShellRuntime:
                 "--name",
                 self.sandbox_name,
                 "--from",
-                os.environ.get(
-                    "TRACE_REPLAY_SANDBOX_IMAGE", "nvcr.io/nvidia/base/ubuntu:24.04"
-                ),
+                self.sandbox_image,
+                "--policy",
+                str(policy_path),
                 "--cpu",
                 os.environ.get("TRACE_REPLAY_SANDBOX_CPU", "500m"),
                 "--memory",
@@ -247,11 +349,16 @@ class OpenShellRuntime:
 
     @staticmethod
     def _run_cli(
-        arguments: list[str], *, timeout_seconds: int, check: bool = True
+        arguments: list[str],
+        *,
+        timeout_seconds: int,
+        check: bool = True,
+        input_text: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         try:
             result = subprocess.run(
                 [OPEN_SHELL_CLI, *arguments],
+                input=input_text,
                 capture_output=True,
                 text=True,
                 timeout=timeout_seconds,

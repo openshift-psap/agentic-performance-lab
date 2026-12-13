@@ -67,12 +67,33 @@ def _add_turn_buckets(rows: list[dict[str, Any]]) -> None:
                 })
 
 
+def _ordered_agent_turns(
+    items: list[dict[str, str]], *, trace: str
+) -> list[dict[str, str]]:
+    """Order native measurements by their explicit replay index when present."""
+    raw_indices = [str(item.get("replay_index") or "").strip() for item in items]
+    if not any(raw_indices):
+        return items
+    if any(not raw_index for raw_index in raw_indices):
+        raise ValueError(f"cannot export trace {trace}: incomplete replay_index values")
+    try:
+        indexed_items = [
+            (int(raw_index), item) for raw_index, item in zip(raw_indices, items)
+        ]
+    except ValueError:
+        raise ValueError(f"cannot export trace {trace}: invalid replay_index value") from None
+    indices = [index for index, _ in indexed_items]
+    if any(index < 0 for index in indices) or len(set(indices)) != len(indices):
+        raise ValueError(f"cannot export trace {trace}: replay_index values must be unique and non-negative")
+    return [item for _, item in sorted(indexed_items, key=lambda pair: pair[0])]
+
+
 def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Path) -> None:
     """Write the one exported table of a run: per turn, all traces, with resource distributions."""
     fields = [
         *BUCKET_FIELDS,
         "trace", "session_id", "workload", "agent", "measurement_source",
-        "trace_id", "turn", "agent_turn_id",
+        "trace_id", "turn", "replay_index", "agent_turn_id",
         "context_assembly_ms", "response_processing_ms", "openshell_execution_ms",
         "agent_tool_execution_ms",
         "input_tokens", "output_tokens", "prompt_chars", "request_bytes",
@@ -96,28 +117,36 @@ def write_combined_tables(experiment: Path, rows: list[dict[str, Any]], out: Pat
         else:
             continue
         with source.open(encoding="utf-8", newline="") as handle:
-            for index, item in enumerate(csv.DictReader(handle)):
-                record = {
-                    "trace": summary["trace"], "session_id": summary["session_id"],
-                    "workload": summary["workload"], "agent": summary["agent"],
-                    "measurement_source": measurement_source, **item,
-                }
-                if measurement_source == "agent_native":
-                    record.update({
-                        "trace_id": "",
-                        "turn": index,
-                        "agent_turn_id": item.get("turn_id", ""),
-                        "openshell_execution_ms": "",
-                        "agent_tool_execution_ms": item.get("tool_execution_ms", ""),
-                        "resource_window_status": "unavailable",
-                    })
-                else:
-                    try:
-                        resource_key = (str(item["trace_id"]), int(item["turn"]))
-                    except (KeyError, TypeError, ValueError):
-                        resource_key = ("", -1)
-                    record.update(stats_by_turn.get(resource_key, {"resource_window_status": "unavailable"}))
-                combined.append(record)
+            items = list(csv.DictReader(handle))
+        if measurement_source == "agent_native":
+            items = _ordered_agent_turns(items, trace=str(summary["trace"]))
+        for index, item in enumerate(items):
+            try:
+                replay_index = int(item["replay_index"])
+            except (KeyError, TypeError, ValueError):
+                replay_index = index
+            record = {
+                "trace": summary["trace"], "session_id": summary["session_id"],
+                "workload": summary["workload"], "agent": summary["agent"],
+                "measurement_source": measurement_source, **item,
+            }
+            record["replay_index"] = replay_index
+            if measurement_source == "agent_native":
+                record.update({
+                    "trace_id": "",
+                    "turn": replay_index,
+                    "agent_turn_id": item.get("turn_id", ""),
+                    "openshell_execution_ms": "",
+                    "agent_tool_execution_ms": item.get("tool_execution_ms", ""),
+                    "resource_window_status": "unavailable",
+                })
+            else:
+                try:
+                    resource_key = (str(item["trace_id"]), int(item["turn"]))
+                except (KeyError, TypeError, ValueError):
+                    resource_key = ("", -1)
+                record.update(stats_by_turn.get(resource_key, {"resource_window_status": "unavailable"}))
+            combined.append(record)
     _add_turn_buckets(combined)
     with (out / "per_turn_latency.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")

@@ -135,6 +135,8 @@ spec:
               value: 500m
             - name: TRACE_REPLAY_SANDBOX_MEMORY
               value: 512Mi
+            - name: TRACE_REPLAY_SANDBOX_IMAGE
+              value: localhost/agentic-performance-lab-hermes-sandbox:local
           resources:
             requests:
               cpu: 100m

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from trace_replay_sim.agent_telemetry import (
     AgentTelemetryError,
     load_driver_agent_session_ids,
-    load_observer_jsonl,
+    parse_observer_jsonl,
     write_agent_profile,
 )
 from trace_replay_sim.harnesses import get_harness
@@ -57,17 +58,26 @@ def collect_agent_telemetry(
             f"configured telemetry file {remote_file!r} is empty for {harness} pod {pod!r}"
         )
 
-    event_file = shell_dir / "agent_telemetry.jsonl"
-    event_file.write_text(contents, encoding="utf-8")
-    records = load_observer_jsonl(event_file)
+    records = parse_observer_jsonl(contents)
     matching_records = [
-        record for record in records if record.get("session_id") in session_ids
+        record
+        for record in records
+        if isinstance(record.get("session_id"), str)
+        and record["session_id"] in session_ids
     ]
     if not matching_records:
         raise AgentTelemetryError(
             "no agent telemetry events matched the measured driver sessions"
         )
 
+    event_file = shell_dir / "agent_telemetry.jsonl"
+    event_file.write_text(
+        "".join(
+            json.dumps(record, separators=(",", ":")) + "\n"
+            for record in matching_records
+        ),
+        encoding="utf-8",
+    )
     measurements = telemetry_adapter.normalize(matching_records)
     if not measurements:
         raise AgentTelemetryError("no measured agent telemetry turns were available")

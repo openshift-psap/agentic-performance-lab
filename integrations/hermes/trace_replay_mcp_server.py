@@ -136,25 +136,6 @@ def _fetch_tool_call(arguments: dict[str, object]) -> dict[str, Any]:
     return details
 
 
-def _backend_execute_url() -> str:
-    namespace = os.environ.get("TRACE_REPLAY_NAMESPACE", "").strip()
-    service = os.environ.get("TRACE_REPLAY_BACKEND_SERVICE", "").strip()
-    port_text = os.environ.get("TRACE_REPLAY_BACKEND_PORT", "").strip()
-    if (
-        not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", namespace)
-        or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", service)
-    ):
-        raise ReplayToolError("run-scoped workload backend Service is not configured")
-    try:
-        port = int(port_text)
-    except ValueError as exc:
-        raise ReplayToolError("TRACE_REPLAY_BACKEND_PORT must be an integer") from exc
-    if not 1 <= port <= 65535:
-        raise ReplayToolError("TRACE_REPLAY_BACKEND_PORT must be between 1 and 65535")
-    host = f"{service}.{namespace}.svc.cluster.local:{port}"
-    return f"http://{host}/execute"
-
-
 def _execute_workload_tool(
     details: dict[str, Any], *, trace_id: str, run_key: str
 ) -> str:
@@ -180,21 +161,12 @@ def _execute_workload_tool(
         request_body["trace_id"] = trace_id
     if run_key:
         request_body["run_key"] = run_key
-    request = urllib.request.Request(
-        _backend_execute_url(),
-        data=json.dumps(request_body).encode("utf-8"),
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(request, timeout=180) as response:
-            body = response.read(MAX_TOOL_DATA_BYTES + 1)
-    except urllib.error.HTTPError as exc:
-        body = exc.read(MAX_TOOL_DATA_BYTES + 1) if exc.fp else b""
-        detail = body.decode("utf-8", errors="replace")[:500]
-        raise ReplayToolError(f"workload backend returned HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, OSError) as exc:
-        raise ReplayToolError("run-scoped workload backend could not execute the tool") from exc
+        body = OpenShellRuntime().execute_workload_backend(request_body).encode("utf-8")
+    except OpenShellRuntimeError as exc:
+        raise ReplayToolError(
+            f"OpenShell sandbox could not execute the workload tool: {exc}"
+        ) from exc
     if len(body) > MAX_TOOL_DATA_BYTES:
         raise ReplayToolError("workload backend response exceeds the 64 KiB limit")
     try:

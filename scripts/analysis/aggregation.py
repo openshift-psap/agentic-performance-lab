@@ -135,7 +135,7 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
         "turns": turns_count,
         "tool_calls": tool_count,
         "tool_errors": tool_errors,
-        "successful_tool_calls": max(0, len(tools) - tool_errors),
+        "successful_tool_calls": max(0, len(measured_tools) - tool_errors),
         "tool_failure_calls": tool_errors,
         "openshell_exec_span_count": openshell_exec_span_count,
         "backend_kind": backend_kind,

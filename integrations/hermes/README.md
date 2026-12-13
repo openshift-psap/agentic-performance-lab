@@ -28,6 +28,19 @@ digest for repeatable builds. Before running on a cluster, make the image
 available to the target nodes and update the `image` fields in
 `k8s/hermes-cluster.yaml` to the image reference they can pull.
 
+Build the minimal Python image used by the OpenShell sandbox to send the
+workload-backend request:
+
+```sh
+podman build --pull=always --all-platforms \
+  -f integrations/hermes/sandbox.Dockerfile \
+  --manifest localhost/agentic-performance-lab-hermes-sandbox:local \
+  integrations/hermes
+```
+
+Make this second image available to the OpenShell sandbox node as well. It
+contains only the standard-library backend request helper.
+
 ## Configure the attached agent
 
 `attached-agent.example.json` shows the Hermes API adapter, API-key Secret,
@@ -57,19 +70,22 @@ before the Deployment starts:
 
 The example includes the zero-replica mock Deployment template and a Jaeger
 Deployment. The replay controller creates run-scoped mock resources from that
-template. The sandbox MCP server performs a fixed `true` probe to verify the
-OpenShell connection; this example routes the saved workload tool call through
-the Tau2 backend rather than executing it in the sandbox.
+template. The MCP server sends each saved workload request to the Tau2 backend
+by running the helper inside the named OpenShell sandbox. Sandbox creation
+installs a run-specific OpenShell policy that permits only `POST /execute` to
+the selected backend Service from the helper's Python interpreter. A missing
+sandbox or a failed sandbox command fails the tool call; the Hermes pod does
+not fall back to calling the backend directly.
 
 ## Adapt and render the manifests
 
 The sample namespace and resource prefix are `agentic-performance-lab` and
-`trace-replay`. Before applying the manifests, update the image, namespace,
-OpenShell endpoint and workspace, PVC name, backend Service, and `TRACE_REPLAY_NODE`
-to match the authorized cluster and run profile. Keep the run resource prefix
-unique and short enough that the controller's derived Kubernetes names fit
-DNS-label limits. Do not put API keys or TLS private keys in the ConfigMap or
-image.
+`trace-replay`. Before applying the manifests, update the Hermes and sandbox
+images, namespace, OpenShell endpoint and workspace, PVC name, backend Service,
+and `TRACE_REPLAY_NODE` to match the authorized cluster and run profile. Keep
+the run resource prefix unique and short enough that the controller's derived
+Kubernetes names fit DNS-label limits. Do not put API keys or TLS private keys
+in the ConfigMap or image.
 
 Render the example locally:
 

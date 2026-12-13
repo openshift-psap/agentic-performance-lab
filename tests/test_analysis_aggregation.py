@@ -59,6 +59,7 @@ def test_agent_native_profile_is_included_in_trace_summary(tmp_path: Path) -> No
     assert summary["turns"] == 1
     assert summary["tool_calls"] == 2
     assert summary["tool_errors"] == 1
+    assert summary["successful_tool_calls"] == 1
     assert summary["context_total_ms"] == 10
     assert summary["model_total_ms"] == 20
     assert summary["response_total_ms"] == 3
