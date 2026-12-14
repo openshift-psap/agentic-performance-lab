@@ -52,6 +52,23 @@ def test_output_validation_accepts_complete_tables(tmp_path):
     assert evidence["tables"]["data/shell/profile-v2/tables/per_turn_latency.csv"] == 2
 
 
+def test_output_validation_accepts_generic_agent_container_samples(tmp_path):
+    trace = valid_trace(tmp_path)
+    cgroup = trace / "data/shell/prometheus/cgroup"
+    (cgroup / "openclaw_gateway.csv").rename(cgroup / "agent_container.csv")
+
+    evidence = validate_trace_output(
+        trace,
+        expected_turns=2,
+        expected_tool_calls=1,
+        expected_backend_calls=1,
+        backend_dir_name="backend",
+    )
+
+    assert evidence["passed"] is True
+    assert evidence["cgroup_rows"]["agent_container.csv"] == 2
+
+
 def test_output_validation_rejects_first_turn_response_processing(tmp_path):
     trace = valid_trace(tmp_path)
     path = trace / "data/shell/profile-v2/tables/per_turn_efficiency.csv"

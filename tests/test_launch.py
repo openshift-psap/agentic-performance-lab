@@ -20,7 +20,6 @@ from scripts.experiment.launch import (
     LaunchError,
     apply_environment,
     controller_argv,
-    default_out_dir,
     environment,
     load_profile,
     profile_path,
@@ -196,8 +195,16 @@ def test_discover_mode_needs_something_to_look_for():
 def test_discover_mode_checks_the_wrapper_name():
     with pytest.raises(LaunchError, match="fleet.discover.harness must be"):
         validate(
-            _profile(fleet={"mode": "discover", "discover": {"harness": "hermes"}})
+            _profile(fleet={"mode": "discover", "discover": {"harness": "unknown-agent"}})
         )
+
+
+def test_discover_mode_accepts_the_hermes_adapter():
+    profile = validate(
+        _profile(fleet={"mode": "discover", "discover": {"harness": "hermes"}})
+    )
+
+    assert profile["fleet"]["discover"]["harness"] == "hermes"
 
 
 def test_sessions_are_resolved_through_the_corpus(tmp_path):

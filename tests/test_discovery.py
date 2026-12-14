@@ -65,6 +65,26 @@ def test_an_openai_compatible_agent_is_recognized(endpoint):
     assert "openai-compatible: 200" in detection.evidence
 
 
+def test_hermes_is_recognized_from_its_capabilities_document(endpoint):
+    url, server = endpoint
+    server.routes["/v1/models"] = (200, {"data": [{"id": "team-hermes"}]})
+    server.routes["/v1/capabilities"] = (
+        200,
+        {
+            "object": "hermes.api_server.capabilities",
+            "platform": "hermes-agent",
+            "model": "team-hermes",
+            "features": {"chat_completions": True},
+        },
+    )
+
+    detection = detect(url)
+
+    assert detection.harness == "hermes"
+    assert detection.model == "team-hermes"
+    assert "capabilities: 200" in detection.evidence
+
+
 def test_an_openclaw_agent_is_recognized(endpoint):
     url, server = endpoint
     server.routes["/v1/models"] = (200, {"data": [{"id": "openclaw/perf_agent"}]})
@@ -255,6 +275,20 @@ def test_an_agent_without_a_service_is_still_reachable():
 
     assert candidate.service == ""
     assert candidate.port == 18790
+
+
+def test_discovery_uses_the_adapter_port_when_no_port_is_declared():
+    cluster = _FakeCluster(
+        deployments=[_deployment("hermes-gateway", container_port=0)],
+        services=[],
+        pods=[_pod("hermes-gateway")],
+    )
+
+    candidate = list_candidates(
+        cluster, namespace="acme-agents", default_port=8642
+    )[0]
+
+    assert candidate.port == 8642
 
 
 def test_the_workspace_comes_from_the_agent_container():

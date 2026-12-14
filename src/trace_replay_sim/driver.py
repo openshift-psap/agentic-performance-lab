@@ -8,8 +8,10 @@ owns the tool loop in between.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import statistics
 import time
 import urllib.error
@@ -20,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from trace_replay_sim.harnesses import get_harness
+from trace_replay_sim.harnesses import available_harnesses, get_harness
 
 OTLP_ENDPOINT = os.environ.get("OTLP_ENDPOINT", "http://trace-replay-jaeger.trace-replay.svc.cluster.local:4318")
 
@@ -36,6 +38,8 @@ class RequestResult:
     e2e_ms: float
     ttft_ms: float | None
     harness: str = "openclaw"
+    agent_session_id: str = ""
+    replay_run_key: str = ""
     # absolute monotonic ns edges (single clock within this process)
     t_send_ns: int = 0
     t_first_ns: int = 0
@@ -89,6 +93,14 @@ def new_trace_context() -> tuple[str, str, str]:
     span_id = uuid.uuid4().hex[:16]  # 16 hex chars
     traceparent = f"00-{trace_id}-{span_id}-01"
     return trace_id, span_id, traceparent
+
+
+def _agent_conversation_id(session_id: str, run_key: str) -> str:
+    """Return a bounded, run-scoped ID for adapters with server-side history."""
+    identity = hashlib.sha256(
+        f"{session_id}:{run_key}".encode("utf-8")
+    ).hexdigest()[:32]
+    return f"trace-replay-{identity}"
 
 
 def _export_session_span(res: RequestResult) -> None:
@@ -223,16 +235,20 @@ def run_one(session: dict[str, Any], *, layer: str, url: str, model: str | None,
             timeout: float, stream: bool, export_spans: bool,
             prompt_override: str | None = None,
             previous_response_id: str | None = None,
+            conversation_id: str | None = None,
             harness: str = "openclaw") -> RequestResult:
     prompt = prompt_override if prompt_override is not None else tagged_prompt(session)
+    run_key_match = re.search(r"^REPLAY_RUN_KEY=([a-f0-9]{32})$", prompt, re.MULTILINE)
+    replay_run_key = run_key_match.group(1) if run_key_match else ""
+    if harness == "hermes" and "REPLAY_HARNESS=hermes" not in prompt:
+        prompt = f"REPLAY_HARNESS=hermes\n{prompt}"
     trace_id, span_id, traceparent = new_trace_context()
     sid = str(session.get("session_id"))
     headers = {"Content-Type": "application/json", "traceparent": traceparent}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-        headers["x-openclaw-token"] = token
 
     if layer == "mock-direct":
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         effective_model = model or "replay"
         path = url.rstrip("/") + "/v1/chat/completions"
         payload: dict[str, Any] = {
@@ -250,6 +266,9 @@ def run_one(session: dict[str, Any], *, layer: str, url: str, model: str | None,
             prompt=prompt,
             stream=stream,
             previous_response_id=previous_response_id,
+        )
+        headers.update(
+            adapter.request_headers(token=token, conversation_id=conversation_id)
         )
         selected_harness = adapter.name
     data = json.dumps(payload).encode("utf-8")
@@ -275,11 +294,6 @@ def run_one(session: dict[str, Any], *, layer: str, url: str, model: str | None,
             event_type for event_type in phases.get("event_types", {})
             if "failed" in event_type.lower() or "error" in event_type.lower()
         ]
-        terminal_success_events = [
-            event_type for event_type in phases.get("event_types", {})
-            if event_type.lower().endswith((".completed", ".done"))
-            or event_type.lower() in {"response.completed", "response.done"}
-        ]
         # Some long OpenClaw sessions emit response.failed on an otherwise
         # successful HTTP stream and then continue with model/tool activity.
         # Keep this protocol anomaly visible, but do not discard the run here:
@@ -295,6 +309,8 @@ def run_one(session: dict[str, Any], *, layer: str, url: str, model: str | None,
         request_error = ""
         res = RequestResult(
             session_id=sid, layer=layer, harness=selected_harness,
+            agent_session_id=conversation_id or "",
+            replay_run_key=replay_run_key,
             ok=request_ok, status=status, error=request_error,
             e2e_ms=round(e2e_ms, 3), ttft_ms=round(ttft_ms, 3) if ttft_ms is not None else None,
             t_send_ns=t_send_ns, t_first_ns=t_first_ns or t_end_ns, t_end_ns=t_end_ns,
@@ -315,6 +331,8 @@ def run_one(session: dict[str, Any], *, layer: str, url: str, model: str | None,
         err = exc.read().decode("utf-8", errors="replace")[:500]
         res = RequestResult(
             session_id=sid, layer=layer, harness=selected_harness,
+            agent_session_id=conversation_id or "",
+            replay_run_key=replay_run_key,
             ok=False, status=exc.code, error=err,
             e2e_ms=round((t_end_ns - t_send_ns) / 1e6, 3), ttft_ms=None,
             t_send_ns=t_send_ns, t_first_ns=t_end_ns, t_end_ns=t_end_ns,
@@ -325,6 +343,8 @@ def run_one(session: dict[str, Any], *, layer: str, url: str, model: str | None,
         t_end_ns = time.perf_counter_ns()
         res = RequestResult(
             session_id=sid, layer=layer, harness=selected_harness,
+            agent_session_id=conversation_id or "",
+            replay_run_key=replay_run_key,
             ok=False, status=None, error=str(exc)[:500],
             e2e_ms=round((t_end_ns - t_send_ns) / 1e6, 3), ttft_ms=None,
             t_send_ns=t_send_ns, t_first_ns=t_end_ns, t_end_ns=t_end_ns,
@@ -388,7 +408,7 @@ def drive(
     run_nonce = uuid.uuid4().hex[:10]
     def run_session(session: dict[str, Any]) -> RequestResult:
         session_id = str(session.get("session_id") or "unknown")
-        user_key = user_key_override or f"trace-replay:{session_id}:{run_nonce}"
+        conversation_id = _agent_conversation_id(session_id, run_nonce)
         if prewarm:
             warmup_prompt = (
                 f"REPLAY_SESSION_ID={session_id}\n"
@@ -400,7 +420,8 @@ def drive(
             warmup = run_one(
                 session, layer=layer, url=url, model=model, token=token,
                 timeout=timeout, stream=stream, export_spans=export_spans,
-                prompt_override=warmup_prompt, harness=harness,
+                prompt_override=warmup_prompt, conversation_id=conversation_id,
+                harness=harness,
             )
             warmup_ended = time.time()
             warmup_records[session_id] = {
@@ -420,7 +441,7 @@ def drive(
         return run_one(
             session, layer=layer, url=url, model=model, token=token,
             timeout=timeout, stream=stream, export_spans=export_spans,
-            harness=harness,
+            conversation_id=conversation_id, harness=harness,
         )
 
     with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
@@ -436,7 +457,7 @@ def drive(
         default=run_started,
     )
     wall_s = max(0.001, ended - measured_started)
-    summary = summarize(results)
+    summary: dict[str, Any] = summarize(results)
     summary.update(
         {
             "layer": layer,
@@ -503,11 +524,10 @@ def drive_session_turns(
         raise ValueError("session-turn mode requires a non-empty corpus")
     session = sessions[0]
     session_id = str(session.get("session_id"))
-    # Never inherit conversation state from an earlier benchmark. The mock
-    # session identity remains stable for replay matching, while OpenClaw gets
-    # a unique user/session key for this run.
+    # Keep replay matching stable while giving each agent run isolated history.
     user_key = user_key_override or f"trace-replay:{session_id}:{uuid.uuid4().hex[:10]}"
     replay_run_key = uuid.uuid4().hex
+    conversation_id = _agent_conversation_id(session_id, replay_run_key)
     out_dir.mkdir(parents=True, exist_ok=True)
     run_started = time.time()
     measured_started = run_started
@@ -533,6 +553,7 @@ def drive_session_turns(
             stream=stream,
             export_spans=export_spans,
             prompt_override=warmup_prompt,
+            conversation_id=conversation_id,
             harness=harness,
         )
         warmup_ended = time.time()
@@ -551,7 +572,7 @@ def drive_session_turns(
         if warmup.response_id:
             previous_response_id = warmup.response_id
         if prewarm_only:
-            summary = {
+            prewarm_summary = {
                 "ok": True,
                 "errors": 0,
                 "ok_count": 1,
@@ -575,9 +596,9 @@ def drive_session_turns(
                 "rps": 0.0,
                 "ok_rps": 0.0,
             }
-            (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            (out_dir / "summary.json").write_text(json.dumps(prewarm_summary, indent=2), encoding="utf-8")
             (out_dir / "requests.jsonl").write_text("", encoding="utf-8")
-            return summary
+            return prewarm_summary
         measured_started = time.time()
     for turn in session.get("turns") or []:
         turn_index = int(turn.get("index") or 0)
@@ -605,6 +626,7 @@ def drive_session_turns(
             export_spans=export_spans,
             prompt_override=prompt,
             previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
             harness=harness,
         )
         results.append(result)
@@ -612,7 +634,7 @@ def drive_session_turns(
             previous_response_id = result.response_id
     ended = time.time()
     wall_s = max(0.001, ended - measured_started)
-    summary = summarize(results)
+    summary: dict[str, Any] = summarize(results)
     summary.update({
         "layer": layer,
         "harness": "mock-llm" if layer == "mock-direct" else get_harness(harness).name,
@@ -679,11 +701,10 @@ def drive_client_turns(
             "content": str(session.get("user_prompt") or "Continue the recorded task."),
         }]
     events.sort(key=lambda event: int(event.get("turn_index") or 0))
-    # Never inherit conversation state from an earlier benchmark. The mock
-    # session identity remains stable for replay matching, while OpenClaw gets
-    # a unique user/session key for this run.
+    # Keep replay matching stable while giving each agent run isolated history.
     user_key = user_key_override or f"trace-replay:{session_id}:{uuid.uuid4().hex[:10]}"
     replay_run_key = uuid.uuid4().hex
+    conversation_id = _agent_conversation_id(session_id, replay_run_key)
     out_dir.mkdir(parents=True, exist_ok=True)
     run_started = time.time()
     measured_started = run_started
@@ -709,6 +730,7 @@ def drive_client_turns(
             stream=stream,
             export_spans=export_spans,
             prompt_override=warmup_prompt,
+            conversation_id=conversation_id,
             harness=harness,
         )
         warmup_ended = time.time()
@@ -727,7 +749,7 @@ def drive_client_turns(
         if warmup.response_id:
             previous_response_id = warmup.response_id
         if prewarm_only:
-            summary = {
+            prewarm_summary = {
                 "ok": True,
                 "errors": 0,
                 "ok_count": 1,
@@ -752,9 +774,9 @@ def drive_client_turns(
                 "rps": 0.0,
                 "ok_rps": 0.0,
             }
-            (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            (out_dir / "summary.json").write_text(json.dumps(prewarm_summary, indent=2), encoding="utf-8")
             (out_dir / "requests.jsonl").write_text("", encoding="utf-8")
-            return summary
+            return prewarm_summary
         measured_started = time.time()
     for event_index, event in enumerate(events):
         if event_index and client_gap_ms > 0:
@@ -779,6 +801,7 @@ def drive_client_turns(
             export_spans=export_spans,
             prompt_override=prompt,
             previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
             harness=harness,
         )
         results.append(result)
@@ -786,7 +809,7 @@ def drive_client_turns(
             previous_response_id = result.response_id
     ended = time.time()
     wall_s = max(0.001, ended - measured_started)
-    summary = summarize(results)
+    summary: dict[str, Any] = summarize(results)
     summary.update({
         "layer": layer,
         "harness": "mock-llm" if layer == "mock-direct" else get_harness(harness).name,
@@ -823,7 +846,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--layer", choices=["mock-direct", "openclaw", "shell"], required=True)
     parser.add_argument(
         "--harness",
-        choices=["openclaw", "openai-compatible"],
+        choices=available_harnesses(),
         default="openclaw",
         help="agent harness protocol used by the openclaw/shell layer",
     )

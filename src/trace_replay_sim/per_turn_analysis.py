@@ -334,6 +334,7 @@ def q5_cgroup_memory_cpu(prom_dir: Path, session_count: int) -> dict[str, Any]:
     if components:
         result["status"] = "ok"
         result["components"] = components
+        result["agent_container"] = components.get("agent_container") or components.get("openclaw_gateway")
         result["openclaw_gateway"] = components.get("openclaw_gateway")
         result["openshell_sandbox"] = components.get("openshell_sandbox")
     return result

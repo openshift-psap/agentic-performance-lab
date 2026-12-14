@@ -7,7 +7,12 @@ from typing import Any
 
 from .models import percentile
 
-STAGES = ("context_assembly_ms", "response_processing_ms", "openshell_execution_ms")
+STAGES = (
+    "context_assembly_ms",
+    "response_processing_ms",
+    "openshell_execution_ms",
+    "agent_tool_execution_ms",
+)
 
 
 def latency_distribution(

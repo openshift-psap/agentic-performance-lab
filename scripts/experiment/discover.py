@@ -21,6 +21,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Iterator
 
+from trace_replay_sim.harnesses import get_harness
+
 from .launch import LaunchError, wrapper_names
 from .wrappers import detect, token_hint
 
@@ -79,15 +81,25 @@ def _pods(cluster: Any, namespace: str, selector: str | None) -> list[dict[str, 
     return [item for item in items or [] if isinstance(item, dict)]
 
 
-def _container_port(item: dict[str, Any]) -> tuple[int, str]:
-    """The first declared container port, with the container that declares it."""
+def _container_port(
+    item: dict[str, Any], default_port: int
+) -> tuple[int, str]:
+    """Declared API port or adapter default, with its container name."""
     spec = item.get("spec") or {}
     for container in spec.get("containers") or []:
         for port in container.get("ports") or []:
             value = port.get("containerPort")
             if isinstance(value, int) and value > 0:
                 return value, str(container.get("name") or "gateway")
-    return 18790, "gateway"
+        for variable in container.get("env") or []:
+            if not isinstance(variable, dict):
+                continue
+            if variable.get("name") != "API_SERVER_PORT":
+                continue
+            value = str(variable.get("value") or "")
+            if value.isdigit() and 1 <= int(value) <= 65535:
+                return int(value), str(container.get("name") or "gateway")
+    return default_port, "gateway"
 
 
 def _env_value(item: dict[str, Any], container: str, *names: str) -> str:
@@ -143,6 +155,7 @@ def list_candidates(
     name_prefix: str | None = None,
     label_selector: str | None = None,
     limit: int | None = None,
+    default_port: int = 18790,
 ) -> list[Candidate]:
     """Running agents that match the profile's discover block."""
     deployments = _deployments(cluster, namespace, label_selector)
@@ -164,11 +177,11 @@ def list_candidates(
         if name_prefix and not name.startswith(name_prefix):
             continue
         labels = metadata.get("labels") or {}
-        pod = pod_by_app.get(name)
-        if pod is None:
+        candidate_pod = pod_by_app.get(name)
+        if candidate_pod is None:
             continue
-        pod_labels = (pod.get("metadata") or {}).get("labels") or {}
-        container_port, container = _container_port(item)
+        pod_labels = (candidate_pod.get("metadata") or {}).get("labels") or {}
+        container_port, container = _container_port(item, default_port)
         service = _service_for(services, pod_labels, container_port)
         if service is None:
             # No Service in front of it: reachable as a pod, not by name.
@@ -507,6 +520,11 @@ def resolve_fleet(
     model = spec.get("model")
     token = spec.get("token")
     rebind = str(spec.get("rebind") or "none")
+    default_port = (
+        get_harness(str(harness)).default_port
+        if harness not in (None, "auto")
+        else 18790
+    )
     declared = {
         str(entry[key])
         for entry in entries
@@ -522,6 +540,7 @@ def resolve_fleet(
             name_prefix=spec.get("name_prefix"),
             label_selector=spec.get("label_selector"),
             limit=spec.get("limit"),
+            default_port=default_port,
         )
         if not candidates:
             looked = ", ".join(

@@ -297,6 +297,90 @@ def test_swe_bash_command_reaches_openclaw_before_execution_mapping(monkeypatch)
     assert json.loads(calls[0]["function"]["arguments"]) == {"command": original}
 
 
+def test_hermes_tool_calls_use_the_replay_mcp_bridge():
+    replay = {
+        "session_id": "hermes-session",
+        "turn_seq": 2,
+        "replay_run_key": "b" * 32,
+        "content": "should be suppressed on a tool turn",
+        "tool_calls": [{"name": "mcp__environment__lookup", "arguments": {"id": 7}}],
+    }
+
+    calls = mock_llm.openai_tool_calls(
+        replay["tool_calls"],
+        trace_id="a" * 32,
+        run_key="b" * 32,
+        hermes_replay=True,
+        session_id=replay["session_id"],
+        turn_seq=replay["turn_seq"],
+    )
+    response = mock_llm.chat_completion(
+        replay,
+        "replay",
+        hermes_replay=True,
+        trace_id="a" * 32,
+    )
+
+    assert calls[0]["function"]["name"] == "mcp__trace_replay__execute_recorded_tool"
+    assert json.loads(calls[0]["function"]["arguments"]) == {
+        "session_id": "hermes-session",
+        "turn": 2,
+        "call": 0,
+        "recorded_tool_name": "mcp__environment__lookup",
+        "trace_id": "a" * 32,
+        "run_key": "b" * 32,
+    }
+    message = response["choices"][0]["message"]
+    assert message["content"] == ""
+    assert message["tool_calls"] == calls
+
+
+def test_tool_result_distinguishes_missing_call_from_empty_result():
+    session = {
+        "session_id": "tool-result-session",
+        "turns": [{"tool_calls": [{"recorded_result": ""}, {"recorded_result": "saved"}]}],
+    }
+    index = ReplayIndex(
+        {"sessions": [session], "by_id": {"tool-result-session": session}}
+    )
+
+    assert index.tool_result("tool-result-session", 0, 0) == ""
+    assert index.tool_result("tool-result-session", 0, 1) == "saved"
+    assert index.tool_result("tool-result-session", 0, 2) is None
+    assert index.tool_result("unknown-session", 0, 0) is None
+
+
+def test_tool_call_returns_only_saved_backend_inputs():
+    session = {
+        "session_id": "tool-call-session",
+        "workload": "customer_support_ops",
+        "workload_profile": "tau2",
+        "turns": [{
+            "tool_calls": [{
+                "name": "lookup",
+                "arguments": {"reservation_id": "R1"},
+                "recorded_result": "saved output",
+            }],
+        }],
+    }
+    index = ReplayIndex(
+        {"sessions": [session], "by_id": {"tool-call-session": session}}
+    )
+
+    assert index.tool_call("tool-call-session", 0, 0) == {
+        "session_id": "tool-call-session",
+        "workload": "customer_support_ops",
+        "benchmark": "tau2",
+        "replay_turn": 0,
+        "turn": 0,
+        "call": 0,
+        "tool": "lookup",
+        "arguments": {"reservation_id": "R1"},
+        "recorded_result_bytes": len("saved output"),
+    }
+    assert index.tool_call("tool-call-session", 0, 1) is None
+
+
 def test_mapped_tool_stream_uses_full_decode_budget_and_explicit_zero(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(mock_llm, "OTLP_ENDPOINT", "")
     monkeypatch.setenv("MAP_TOOLS_TO_SANDBOX", "1")
@@ -500,7 +584,11 @@ def test_per_turn_edges_timing_and_correlation(tmp_path: Path, monkeypatch):
         with urllib.request.urlopen(req, timeout=10) as resp:
             resp.read()
 
-    recs = [json.loads(l) for l in edges.read_text().splitlines() if l.strip()]
+    recs = [
+        json.loads(line)
+        for line in edges.read_text().splitlines()
+        if line.strip()
+    ]
     assert len(recs) == 3
     recs.sort(key=lambda r: r["turn_seq"])
 

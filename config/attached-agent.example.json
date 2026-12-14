@@ -19,6 +19,7 @@
       },
       "pod_selector": "app=my-openclaw-agent",
       "container": "gateway",
+      "telemetry_file": null,
       "jaeger_service": "openclaw-gateway-shell"
     }
   ]

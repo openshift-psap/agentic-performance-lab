@@ -71,14 +71,16 @@ def test_read_mock_edges_falls_back_to_full_read() -> None:
     assert len(cluster.calls) == 2
 
 
-def test_session_edges_require_session_and_trace_id() -> None:
+def test_session_edges_match_trace_id_or_run_key() -> None:
     lines = [
         '{"session_id": "s-1", "trace_id": "keep"}',
         '{"session_id": "s-1", "trace_id": "old"}',
         '{"session_id": "s-2", "trace_id": "keep"}',
+        '{"session_id": "s-1", "trace_id": "", "replay_run_key": "run-1"}',
         "not json",
     ]
     assert trace_manager._session_edges("\n".join(lines), "s-1", {"keep"}) == [lines[0]]
+    assert trace_manager._session_edges("\n".join(lines), "s-1", set(), "run-1") == [lines[3]]
 
 
 def test_read_summary_accepts_only_objects(tmp_path) -> None:

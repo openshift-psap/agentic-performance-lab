@@ -6,9 +6,9 @@ a wrapper.  The two shipped wrappers cover the OpenAI Responses API (OpenClaw)
 and the OpenAI chat-completions shape that most other harnesses expose, so an
 unrelated agent can be measured without new driver code.
 
-Probing is deliberately read-only and tiny: ask what models the endpoint
-serves, then send one one-token request down each protocol path.  The first
-one that answers 2xx names the wrapper.
+Probing first asks for the served models and any protocol capabilities. If no
+adapter identifies itself there, it sends one small request down each supported
+protocol path.
 
     detect("http://hermes-gateway:18790")
     -> Detection(harness="openai-compatible", model="hermes/alpha", ...)
@@ -26,6 +26,7 @@ from trace_replay_sim.harnesses import available_harnesses, get_harness
 
 PROBE_PROMPT = "ping"
 MODELS_PATH = "/v1/models"
+CAPABILITIES_PATH = "/v1/capabilities"
 
 
 @dataclass(frozen=True)
@@ -105,6 +106,24 @@ def _served_models(
     )
 
 
+def _capabilities(
+    base_url: str, *, token: str | None, timeout: float, opener: _Opener
+) -> tuple[int, dict[str, object] | None]:
+    status, text = _request(
+        base_url.rstrip("/") + CAPABILITIES_PATH,
+        token=token,
+        timeout=timeout,
+        opener=opener,
+    )
+    if not 200 <= status < 300:
+        return status, None
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return status, None
+    return status, payload if isinstance(payload, dict) else None
+
+
 def detect(
     base_url: str,
     *,
@@ -116,6 +135,21 @@ def detect(
     open_url = opener or urllib.request.urlopen
     models = _served_models(base_url, token=token, timeout=timeout, opener=open_url)
     evidence: list[str] = [f"models: {', '.join(models)}"] if models else ["models: none"]
+    capability_status, capabilities = _capabilities(
+        base_url, token=token, timeout=timeout, opener=open_url
+    )
+    evidence.append(f"capabilities: {capability_status or 'unreachable'}")
+    if capabilities is not None:
+        for name in available_harnesses():
+            adapter = get_harness(name)
+            if not adapter.matches_capabilities(capabilities):
+                continue
+            return Detection(
+                harness=adapter.name,
+                model=models[0] if models else adapter.default_model,
+                models=models,
+                evidence=tuple(evidence),
+            )
     for name in available_harnesses():
         adapter = get_harness(name)
         url, body = adapter.build_request(

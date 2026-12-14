@@ -1,0 +1,12 @@
+name: trace-replay-observer
+version: 0.1.0
+description: "Write sanitized Hermes lifecycle telemetry for agentic-performance-lab."
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - pre_api_request
+  - post_api_request
+  - api_request_error
+  - on_tool_start
+  - post_tool_call
+  - on_session_end

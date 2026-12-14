@@ -14,8 +14,10 @@ SOURCE_FIELDS = (
 )
 EXPORT_FIELDS = [
     *BUCKET_FIELDS,
-    "trace", "session_id", "workload", "agent", "trace_id", "turn",
+    "trace", "session_id", "workload", "agent", "measurement_source",
+    "trace_id", "turn", "replay_index", "agent_turn_id",
     "context_assembly_ms", "response_processing_ms", "openshell_execution_ms",
+    "agent_tool_execution_ms",
     "input_tokens", "output_tokens", "prompt_chars", "request_bytes",
     "input_messages", "input_message_chars", "tool_count", *resource_stat_fields(),
     "resource_window_status", *resource_sample_count_fields(), *resource_component_status_fields(),
@@ -154,6 +156,56 @@ def test_multiple_sandbox_instances_are_not_pooled_as_one(tmp_path):
     _, rows = export(experiment, ["trace-a"])
     assert rows[0]["openshell_sandbox_resource_status"] == "multiple_instances"
     assert rows[0]["openshell_sandbox_memory_mib_mean"] == ""
+
+
+def test_agent_native_turns_are_exported_without_jaeger_resource_windows(tmp_path):
+    experiment = tmp_path / "experiment"
+    trace_name = "trace-hermes"
+    tables = experiment / "traces" / trace_name / "data/shell/profile-v2/tables"
+    tables.mkdir(parents=True)
+    with (tables / "agent_per_turn.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=(
+                "agent", "session_id", "turn_id", "replay_index", "context_assembly_ms",
+                "model_call_ms", "response_processing_ms", "tool_execution_ms",
+                "tool_count", "tool_failures",
+            ),
+        )
+        writer.writeheader()
+        writer.writerows(
+            [
+                {"session_id": "session-a", "turn_id": "turn-2", "replay_index": 1,
+                 "context_assembly_ms": 12, "model_call_ms": 22, "response_processing_ms": 4,
+                 "tool_execution_ms": 9, "tool_count": 1},
+                {"session_id": "session-a", "turn_id": "turn-10", "replay_index": 0,
+                 "context_assembly_ms": 10, "model_call_ms": 20, "response_processing_ms": 3,
+                 "tool_execution_ms": 7, "tool_count": 1},
+            ]
+        )
+    out = experiment / "analysis"
+    out.mkdir()
+    write_combined_tables(
+        experiment,
+        [{
+            "trace": trace_name,
+            "session_id": "session-a",
+            "workload": "customer_support_ops",
+            "agent": "hermes",
+            "measurement_source": "agent_native",
+        }],
+        out,
+    )
+
+    with (out / "per_turn_latency.csv").open(encoding="utf-8", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [row["agent_turn_id"] for row in rows] == ["turn-10", "turn-2"]
+    assert [row["turn"] for row in rows] == ["0", "1"]
+    assert [row["replay_index"] for row in rows] == ["0", "1"]
+    assert [row["agent_tool_execution_ms"] for row in rows] == ["7", "9"]
+    assert all(row["measurement_source"] == "agent_native" for row in rows)
+    assert all(row["trace_id"] == "" and row["openshell_execution_ms"] == "" for row in rows)
+    assert all(row["resource_window_status"] == "unavailable" for row in rows)
 
 
 def _bucket_rows(trace, count):

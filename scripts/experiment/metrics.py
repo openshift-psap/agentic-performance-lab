@@ -412,9 +412,9 @@ def _collect_backend_events(
     backend does not honour the contract of this commit and the run fails with
     a report instead of writing a header-only CSV.
     """
-    if not trace_ids:
+    if not trace_ids and not run_key:
         raise ValueError(
-            "current Jaeger trace IDs are required for backend event collection"
+            "current Jaeger trace IDs or a replay run key are required for backend event collection"
         )
     since = (
         datetime.fromtimestamp(max(0.0, start - 5.0), timezone.utc)

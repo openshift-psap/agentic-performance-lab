@@ -21,6 +21,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from .agent_telemetry import AGENT_PROFILE_SCHEMA
+
 
 SCHEMA = "agentic.trace-replay.functional-conformance.v1"
 _VOLATILE_KEYS = {
@@ -182,6 +184,24 @@ def _mock_edges(trace_dir: Path, session_id: str) -> list[dict[str, Any]]:
     return normalized
 
 
+def _is_empty_post_trajectory_exhaustion(
+    edge: dict[str, Any], expected_turn_count: int
+) -> bool:
+    """Identify an empty mock request after all recorded turns have completed."""
+    turn_value = edge.get("turn_seq")
+    if turn_value is None:
+        return False
+    turn = int(turn_value)
+    return (
+        turn >= expected_turn_count
+        and bool(edge.get("exhausted"))
+        and not bool(edge.get("miss"))
+        and int(edge.get("input_tokens") or 0) == 0
+        and int(edge.get("n_tool_calls") or 0) == 0
+        and int(edge.get("recorded_tool_calls", 0) or 0) == 0
+    )
+
+
 def _phase_check(trace_dir: Path, expected_turns: int) -> dict[str, Any]:
     path = trace_dir / "data/shell/profile-v2/tables/per_turn_efficiency.csv"
     if not path.exists():
@@ -231,7 +251,13 @@ def verify_trace(
     session_id = str(session.get("session_id") or "")
     expected_turns = session.get("turns") or []
     expected_tools = _expected_tools(session)
-    edges = _mock_edges(trace_dir, session_id)
+    all_edges = _mock_edges(trace_dir, session_id)
+    empty_exhaustions = [
+        edge
+        for edge in all_edges
+        if _is_empty_post_trajectory_exhaustion(edge, len(expected_turns))
+    ]
+    edges = [edge for edge in all_edges if edge not in empty_exhaustions]
     edge_turns = [int(row.get("turn_seq")) for row in edges if row.get("turn_seq") is not None and int(row.get("turn_seq")) >= 0]
     expected_counts = [len(turn.get("tool_calls") or []) for turn in expected_turns]
     # Start-only replay may add an explicitly marked local no-op tool to bridge
@@ -256,7 +282,60 @@ def verify_trace(
         observed=observed_counts,
         details="tool-call cardinality is compared before timing analysis",
     ))
-    checks.append(_phase_check(trace_dir, len(expected_turns)))
+    if empty_exhaustions:
+        checks.append(_warning(
+            "empty_post_trajectory_exhaustion",
+            expected="no model requests after the recorded trajectory",
+            observed={
+                "requests": len(empty_exhaustions),
+                "turn_indices": [int(edge["turn_seq"]) for edge in empty_exhaustions],
+            },
+            details=(
+                "empty requests after the final recorded turn exhausted the mock corpus; "
+                "they had zero input tokens and no tool calls and were excluded from turn counts"
+            ),
+        ))
+    agent_profile = _read_json(
+        trace_dir / "data/shell/profile-v2/agent_profile.json", None
+    )
+    if isinstance(agent_profile, dict) and agent_profile.get("schema") == AGENT_PROFILE_SCHEMA:
+        native_turns = agent_profile.get("turns")
+        native_tools = agent_profile.get("tool_calls")
+        expected_tool_count = sum(expected_counts)
+        native_turn_count = len(native_turns) if isinstance(native_turns, list) else 0
+        native_tool_count = len(native_tools) if isinstance(native_tools, list) else 0
+        measured_boundaries = (
+            isinstance(native_turns, list)
+            and all(
+                isinstance(turn, dict)
+                and turn.get("context_status") == "measured"
+                and turn.get("model_status") == "measured"
+                for turn in native_turns
+            )
+        )
+        reported_tool_count = (
+            sum(
+                int(turn.get("tool_count") or 0)
+                for turn in native_turns
+                if isinstance(turn, dict)
+            )
+            if isinstance(native_turns, list)
+            else 0
+        )
+        checks.append(_check(
+            "agent_native_telemetry",
+            native_turn_count == len(expected_turns)
+            and native_tool_count == expected_tool_count
+            and reported_tool_count == expected_tool_count
+            and measured_boundaries,
+            expected={"turns": len(expected_turns), "tool_calls": expected_tool_count},
+            observed={"turns": native_turn_count, "tool_calls": native_tool_count,
+                      "turn_tool_count": reported_tool_count,
+                      "measured_context_and_model_boundaries": measured_boundaries},
+            details="agent-native telemetry covers every recorded turn and tool call",
+        ))
+    else:
+        checks.append(_phase_check(trace_dir, len(expected_turns)))
 
     if backend_events is not None:
         events = backend_events

@@ -1,0 +1,29 @@
+{
+  "schema": "trace-replay/attached-agent/v1",
+  "agents": [
+    {
+      "name": "trace-replay-hermes",
+      "deployment": "trace-replay-hermes",
+      "service": "trace-replay-hermes",
+      "port": 8642,
+      "model": "hermes-agent",
+      "token_secret": {
+        "name": "trace-replay-hermes-api",
+        "key": "api-server-key"
+      },
+      "harness": "hermes",
+      "workspace": "trace-replay",
+      "rebind": "restore",
+      "model_endpoint": {
+        "configmap": "trace-replay-hermes-config",
+        "key": "config.yaml",
+        "path": "model.base_url",
+        "live_file": "/opt/data/config.yaml"
+      },
+      "pod_selector": "app=trace-replay-hermes",
+      "container": "gateway",
+      "telemetry_file": "/opt/data/trace-replay/agent_telemetry.jsonl",
+      "jaeger_service": "trace-replay-hermes"
+    }
+  ]
+}

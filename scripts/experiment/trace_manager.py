@@ -14,6 +14,10 @@ from pathlib import Path
 from typing import Any
 
 from trace_replay_sim.audit_corpus import classify_session as audit_replay_session
+from trace_replay_sim.agent_telemetry import (
+    AgentTelemetryError,
+    load_driver_replay_run_key,
+)
 from trace_replay_sim.collect import collect as collect_prometheus
 from trace_replay_sim.collect import skipped_report as skipped_prometheus_report
 from trace_replay_sim.collect import write_report as write_prometheus_report
@@ -35,6 +39,7 @@ from trace_replay_sim.workloads import (
 
 from .cleanup import cleanup_trace_resources, driver_token_secret_name
 from .attach import TokenSecret
+from .agent_telemetry_collection import collect_agent_telemetry
 from .config import (
     LOG,
     RESOURCE_PREFIX,
@@ -807,16 +812,15 @@ def create_trace_job(
             indent=2,
         )
     )
-    cm = f"{RESOURCE_PREFIX}-{run_id}-corpus-{workload[:20]}-{index:03d}"
-    job = f"{RESOURCE_PREFIX}-{run_id}-trace-{workload[:20]}-{index:03d}" + (
-        f"-r{attempt}" if attempt else ""
-    )
     if prewarm_only:
         # Prewarm Jobs are short-lived control traffic; keep their resource
         # names well below Kubernetes' 63-character name/label limit even
         # when the workload name is long.
         cm = f"{RESOURCE_PREFIX}-swp-cm-{run_id}-{index:03d}"[:63].rstrip("-")
         job = f"{RESOURCE_PREFIX}-swp-{run_id}-{index:03d}"[:63].rstrip("-")
+    else:
+        cm = _trace_resource_name("corpus", run_id, workload, index, attempt)
+        job = _trace_resource_name("trace", run_id, workload, index, attempt)
     cluster.upsert_owned_configmap(
         cluster.namespace,
         {
@@ -878,6 +882,18 @@ def create_trace_job(
             {"name": "corpus", "mountPath": "/data"},
             {"name": "results", "mountPath": "/results"},
         ],
+        "resources": {
+            "requests": {
+                "cpu": "250m",
+                "memory": "256Mi",
+                "ephemeral-storage": "256Mi",
+            },
+            "limits": {
+                "cpu": "1",
+                "memory": "1Gi",
+                "ephemeral-storage": "1Gi",
+            },
+        },
     }
     if driver_token and driver_token_secret:
         raise ValueError("choose a driver token or Secret reference")
@@ -905,6 +921,18 @@ def create_trace_job(
                     {"name": "source", "mountPath": "/bundle", "readOnly": True},
                     {"name": "driver-app", "mountPath": "/app"},
                 ],
+                "resources": {
+                    "requests": {
+                        "cpu": "100m",
+                        "memory": "128Mi",
+                        "ephemeral-storage": "128Mi",
+                    },
+                    "limits": {
+                        "cpu": "500m",
+                        "memory": "512Mi",
+                        "ephemeral-storage": "512Mi",
+                    },
+                },
             }
         ],
         "containers": [
@@ -923,6 +951,18 @@ def create_trace_job(
                     "while [ ! -f /results/.trace-replay-collector-done ]; do sleep 1; done"
                 ],
                 "volumeMounts": [{"name": "results", "mountPath": "/results"}],
+                "resources": {
+                    "requests": {
+                        "cpu": "25m",
+                        "memory": "32Mi",
+                        "ephemeral-storage": "32Mi",
+                    },
+                    "limits": {
+                        "cpu": "100m",
+                        "memory": "128Mi",
+                        "ephemeral-storage": "128Mi",
+                    },
+                },
             },
         ],
         "volumes": [
@@ -930,9 +970,9 @@ def create_trace_job(
                 "name": "source",
                 "configMap": {"name": f"{RESOURCE_PREFIX}-experiment-driver"},
             },
-            {"name": "driver-app", "emptyDir": {}},
+            {"name": "driver-app", "emptyDir": {"sizeLimit": "128Mi"}},
             {"name": "corpus", "configMap": {"name": cm}},
-            {"name": "results", "emptyDir": {}},
+            {"name": "results", "emptyDir": {"sizeLimit": "1Gi"}},
         ],
     }
     if prewarm_only:
@@ -992,6 +1032,23 @@ def create_trace_job(
         cleanup_trace_resources(cluster, "", cm, secret_name)
         raise
     return job, cm, trace_dir, str(item["session"].get("session_id") or "")
+
+
+def _trace_resource_name(
+    kind: str, run_id: str, workload: str, index: int, attempt: int
+) -> str:
+    """Keep per-trace resource names within Kubernetes label limits."""
+    prefix = f"{RESOURCE_PREFIX}-{run_id}-{kind}-"
+    suffix = f"-{index:03d}" + (f"-r{attempt}" if attempt else "")
+    workload_length = 63 - len(prefix) - len(suffix)
+    if workload_length < 1:
+        raise ValueError(
+            "resource prefix and run ID leave no room for a trace workload name"
+        )
+    workload_part = workload[:workload_length].rstrip("-")
+    if not workload_part:
+        raise ValueError("trace workload name cannot be empty after truncation")
+    return f"{prefix}{workload_part}{suffix}"
 
 
 TRACE_RESULT_TIMEOUT_SECONDS = 7200
@@ -1184,6 +1241,7 @@ def _session_edges(
     mock_edges: str,
     session_id: str,
     trace_ids: set[str],
+    run_key: str = "",
 ) -> list[str]:
     edges: list[str] = []
     for line in mock_edges.splitlines():
@@ -1193,7 +1251,10 @@ def _session_edges(
             continue
         if (
             edge.get("session_id") == session_id
-            and str(edge.get("trace_id") or "") in trace_ids
+            and (
+                str(edge.get("trace_id") or "") in trace_ids
+                or bool(run_key and str(edge.get("replay_run_key") or "") == run_key)
+            )
         ):
             edges.append(line)
     return edges
@@ -1278,10 +1339,15 @@ def collect_trace(
     expected_cgroup_quota: str = "",
     pod_selector: str | None = None,
     gateway_container: str = "gateway",
+    agent_component: str = "openclaw_gateway",
+    agent_harness: str | None = None,
+    agent_telemetry_file: str | None = None,
     otel_service: str = "openclaw-gateway-shell",
     pod_listing: PodListingCache | None = None,
     swe_staged_run_key: str = "",
 ) -> None:
+    if agent_component not in {"openclaw_gateway", "agent_container"}:
+        raise ValueError(f"unsupported agent resource component {agent_component!r}")
     openclaw_pod, openclaw_node = _gateway_target(
         cluster, pod_selector or f"app={agent}"
     )
@@ -1291,7 +1357,7 @@ def collect_trace(
         cluster.namespace,
         openclaw_pod,
         gateway_container,
-        cgroup_dir / "openclaw_gateway.csv",
+        cgroup_dir / f"{agent_component}.csv",
     )
     watcher = SandboxWatcher(
         cluster,
@@ -1306,6 +1372,27 @@ def collect_trace(
     try:
         pod, completed_before_collection = _wait_for_results(cluster, job)
         shell = _copy_results(cluster, trace_dir, pod)
+        agent_profile_path: Path | None = None
+        telemetry_error: AgentTelemetryError | None = None
+        if agent_telemetry_file is not None:
+            if agent_harness is None:
+                telemetry_error = AgentTelemetryError(
+                    "agent_harness is required when agent_telemetry_file is configured"
+                )
+            else:
+                try:
+                    agent_profile_path = collect_agent_telemetry(
+                        cluster,
+                        pod=openclaw_pod,
+                        container=gateway_container,
+                        remote_file=agent_telemetry_file,
+                        harness=agent_harness,
+                        shell_dir=shell,
+                    )
+                except AgentTelemetryError as exc:
+                    # Release the result pod even when the agent did not emit
+                    # its declared telemetry contract.
+                    telemetry_error = exc
         if not completed_before_collection:
             _acknowledge_collection(cluster, pod)
             _wait_for_job(cluster, job)
@@ -1316,6 +1403,8 @@ def collect_trace(
             watcher.stop(expected_cgroup_quota)
 
     end = time.time()
+    if telemetry_error is not None:
+        raise RuntimeError(str(telemetry_error)) from telemetry_error
     (shell / "terminal.log").write_text(
         cluster.run(["-n", cluster.namespace, "logs", pod, "-c", "driver"], check=False)
     )
@@ -1350,18 +1439,28 @@ def collect_trace(
 
     mock_edges = _read_mock_edges(cluster, mock_deployment, session_id, jaeger_io_lock)
     traces = shell / "traces"
-    _export_traces(
-        traces=traces,
-        start=start,
-        end=end,
-        jaeger=jaeger,
-        jaeger_supplier=jaeger_supplier,
-        jaeger_io_lock=jaeger_io_lock,
-        session_id=session_id,
-        otel_service=otel_service,
-    )
+    native_profile_available = agent_profile_path is not None
+    jaeger_error: RuntimeError | None = None
+    try:
+        _export_traces(
+            traces=traces,
+            start=start,
+            end=end,
+            jaeger=jaeger,
+            jaeger_supplier=jaeger_supplier,
+            jaeger_io_lock=jaeger_io_lock,
+            session_id=session_id,
+            otel_service=otel_service,
+        )
+    except RuntimeError as exc:
+        if not native_profile_available or "jaeger returned no shell traces" not in str(exc).lower():
+            raise
+        jaeger_error = exc
+        traces.mkdir(parents=True, exist_ok=True)
+        (traces / "raw_traces.json").write_text("[]\n", encoding="utf-8")
     raw = load_traces(traces / "raw_traces.json")
-    if not any(has_session(trace, session_id) for trace in raw):
+    has_current_jaeger_trace = any(has_session(trace, session_id) for trace in raw)
+    if not has_current_jaeger_trace and not native_profile_available:
         raise RuntimeError(
             f"Jaeger returned traces but none matched session {session_id}"
         )
@@ -1373,17 +1472,32 @@ def collect_trace(
     except (TypeError, ValueError):
         pass
     filtered = rewrite_filtered_jaeger(
-        trace_dir, raw, session_id, driver_start_us, driver_end_us
+        trace_dir,
+        raw if has_current_jaeger_trace else [],
+        session_id,
+        driver_start_us,
+        driver_end_us,
     )
-    if not filtered:
+    if not filtered and not native_profile_available:
         raise RuntimeError(
             f"No Jaeger traces matched session/time window for {session_id}"
         )
     current_trace_ids = {str(trace.get("traceID") or "") for trace in filtered}
-    session_edges = _session_edges(mock_edges, session_id, current_trace_ids)
+    driver_run_key = (
+        load_driver_replay_run_key(shell / "requests.jsonl")
+        if agent_harness is not None
+        else ""
+    )
+    run_key = swe_staged_run_key or driver_run_key or hashlib.sha256(
+        str(trace_dir.parents[1].resolve()).encode("utf-8")
+    ).hexdigest()[:32]
+    edge_run_key = driver_run_key or run_key
+    session_edges = _session_edges(
+        mock_edges, session_id, current_trace_ids, edge_run_key
+    )
     if not session_edges:
         raise RuntimeError(
-            f"No current mock edges matched Jaeger trace IDs for {session_id}"
+            f"No current mock edges matched the Jaeger trace IDs or replay key for {session_id}"
         )
     (shell / "mock_edges.jsonl").write_text(
         "\n".join(session_edges) + "\n", encoding="utf-8"
@@ -1430,6 +1544,20 @@ def collect_trace(
         driver_requests=shell / "requests.jsonl",
         sandbox_lifecycle=shell / "sandbox_lifecycle.json",
     )
+    (shell / "profile-v2" / "measurement_source.json").write_text(
+        json.dumps(
+            {
+                "schema": "agentic.trace-replay.measurement-source.v1",
+                "agent": agent_harness or "openclaw",
+                "agent_native_profile": native_profile_available,
+                "jaeger_spans": bool(filtered),
+                "jaeger_no_spans_reason": str(jaeger_error) if jaeger_error else None,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     analyze_per_turn(traces, shell / "prometheus", trace_dir / "analysis")
     backend_dir = trace_dir / (
         "data/appworld" if backend.benchmark == "appworld" else "data/backend"
@@ -1441,9 +1569,7 @@ def collect_trace(
         session_id,
         start,
         current_trace_ids,
-        run_key=swe_staged_run_key or hashlib.sha256(
-            str(trace_dir.parents[1].resolve()).encode("utf-8")
-        ).hexdigest()[:32],
+        run_key=run_key,
         end=end,
         report_path=backend_dir / "collection_report.json",
     ).events

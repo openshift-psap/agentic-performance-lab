@@ -1,0 +1,45 @@
+{
+  "model": {
+    "provider": "custom",
+    "default": "trace-replay",
+    "base_url": "http://mock-llm.invalid/v1",
+    "api_mode": "chat_completions",
+    "api_key": ""
+  },
+  "auxiliary": {
+    "title_generation": {
+      "enabled": false
+    }
+  },
+  "plugins": {
+    "enabled": ["trace-replay-observer"]
+  },
+  "platform_toolsets": {
+    "api_server": ["hermes-api-server"]
+  },
+  "mcp_servers": {
+    "trace_replay": {
+      "command": "/opt/hermes/.venv/bin/python",
+      "args": ["/opt/hermes-bridge/trace_replay_mcp_server.py"],
+      "env": {
+        "OPENSHELL_CLI": "${OPENSHELL_CLI}",
+        "OPENSHELL_WORKSPACE": "${OPENSHELL_WORKSPACE}",
+        "TRACE_REPLAY_CONFIG_FILE": "${TRACE_REPLAY_CONFIG_FILE}",
+        "TRACE_REPLAY_SANDBOX_NAME": "${TRACE_REPLAY_SANDBOX_NAME}",
+        "TRACE_REPLAY_WORKSPACE_PVC": "${TRACE_REPLAY_WORKSPACE_PVC}",
+        "TRACE_REPLAY_NODE": "${TRACE_REPLAY_NODE}",
+        "TRACE_REPLAY_RESOURCE_PREFIX": "${TRACE_REPLAY_RESOURCE_PREFIX}",
+        "TRACE_REPLAY_NAMESPACE": "${TRACE_REPLAY_NAMESPACE}",
+        "TRACE_REPLAY_WORKLOAD": "${TRACE_REPLAY_WORKLOAD}",
+        "TRACE_REPLAY_BENCHMARK": "${TRACE_REPLAY_BENCHMARK}",
+        "TRACE_REPLAY_BACKEND_SERVICE": "${TRACE_REPLAY_BACKEND_SERVICE}",
+        "TRACE_REPLAY_BACKEND_PORT": "${TRACE_REPLAY_BACKEND_PORT}"
+      },
+      "tools": {
+        "include": ["execute_recorded_tool"],
+        "resources": false,
+        "prompts": false
+      }
+    }
+  }
+}

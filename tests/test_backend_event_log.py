@@ -106,6 +106,26 @@ def test_keeps_log_events_when_the_endpoint_is_unavailable() -> None:
     assert admission.events == [visible]
 
 
+def test_admits_run_scoped_backend_events_without_jaeger_trace_ids() -> None:
+    run_key = "a" * 32
+    event = _event(trace_id="", run_key=run_key, timestamp_unix_ns=102_000_000_000)
+    backend = SimpleNamespace(
+        namespace="ns", name="backend", event_name=EVENT_NAME, port=9000
+    )
+
+    admission = _collect_backend_events(
+        _cluster(_line(event), json.dumps({"events": [event]})),
+        backend,
+        "s1",
+        100.0,
+        set(),
+        run_key=run_key,
+        end=105.0,
+    )
+
+    assert admission.events == [event]
+
+
 def test_foreign_events_fail_the_trace_and_leave_a_report(tmp_path) -> None:
     """Events recorded by another trace are a contract failure, not silence."""
     foreign = _event(turn=0, call=0, trace_id="t-other")

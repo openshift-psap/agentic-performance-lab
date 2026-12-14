@@ -257,6 +257,16 @@ run. The profiles under `config/run-profiles/` are templates. Fill in your clust
 
 **Pointing at an agent.** Each entry names an existing Deployment and Service in the benchmark namespace. The controller checks the ready pod and its worker node. The profile launcher passes attachment details in memory. The standalone controller also accepts a user-supplied `--attach-agent` manifest. Use `"token_secret": {"name": "agent-auth", "key": "token"}` to reference an existing Secret in the benchmark namespace, or use `token_env` to read the token from the operator environment. Choose only one token source per agent. The controller must be allowed to read the referenced Secret; the driver references it directly. Rebinding requires a benchmark-owned Deployment and its mounted ConfigMap.
 
+For agent-owned phase telemetry, set the optional `telemetry_file` to the
+absolute observer JSONL path inside the agent container. For Hermes, it must
+match the path configured through `TRACE_REPLAY_TELEMETRY_FILE`. After each
+replay, the collector filters events to that replay's driver session IDs and
+writes `data/shell/profile-v2/agent_profile.json`. This supplements the
+existing Jaeger profile; it does not remove the current Jaeger collection
+requirements. Hermes API Server requires bearer authentication, so set its
+`API_SERVER_KEY` and provide the same value as the attached agent's `token`,
+`token_env`, or `token_secret`.
+
 ### 9.1 Adopting agents that are already running
 
 `fleet.mode=discover` answers "who is alive and what does it speak", so you do
@@ -342,10 +352,13 @@ Wrappers, and what each one speaks:
 | --- | --- | --- |
 | `openclaw` | OpenAI Responses (`/v1/responses`) | `openclaw/perf_agent` |
 | `openai-compatible` | OpenAI chat completions (`/v1/chat/completions`) | `agent` |
+| `hermes` | Hermes API Server Chat Completions (`/v1/chat/completions`) | `hermes-agent` |
 
-A different harness needs an adapter in `src/trace_replay_sim/harnesses.py`;
-discovery and the driver both pick it up by name, and the probe learns it
-without a profile change.
+The Hermes adapter uses port `8642` by default, identifies Hermes through
+`/v1/capabilities`, and sends a run-scoped `X-Hermes-Session-Id` across client
+turns. A different agent API can implement the abstract `AgentAdapter` in
+`src/trace_replay_sim/harnesses.py`; the driver and discovery use the
+registered adapter by name.
 
 An adopted agent keeps its own configuration and workspace, so nothing is taken
 on trust. Every workload's backend is checked (`verify_backends`: service,

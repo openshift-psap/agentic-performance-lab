@@ -15,6 +15,16 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
     shell = trace / "data/shell"
     timing = load(shell / "traces/timing_segments.json", [])
     tools = load(shell / "traces/per_tool_segments.json", [])
+    agent_profile = load(shell / "profile-v2/agent_profile.json", None)
+    has_agent_profile = (
+        isinstance(agent_profile, dict)
+        and agent_profile.get("schema")
+        == "agentic-performance-lab.agent-profile.v1"
+        and isinstance(agent_profile.get("turns"), list)
+        and isinstance(agent_profile.get("tool_calls"), list)
+    )
+    agent_turns = agent_profile["turns"] if has_agent_profile else []
+    agent_tools = agent_profile["tool_calls"] if has_agent_profile else []
     raw_traces = load(shell / "traces/raw_traces.json", [])
     if isinstance(raw_traces, dict):
         raw_traces = raw_traces.get("data") or raw_traces.get("traces") or []
@@ -52,6 +62,10 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
                 continue
     prom = shell / "prometheus"
     cgroup = prom / "cgroup"
+    agent_cgroup_path = cgroup / "agent_container.csv"
+    if not agent_cgroup_path.exists():
+        agent_cgroup_path = cgroup / "openclaw_gateway.csv"
+    cgroup_agent = cgroup_stats(agent_cgroup_path, **measured_window)
     cgroup_openclaw = cgroup_stats(cgroup / "openclaw_gateway.csv", **measured_window)
     cgroup_sandbox = cgroup_stats(cgroup / "openshell_sandbox.csv", **measured_window)
     cgroup_openshell_gw = cgroup_stats(cgroup / "openshell_gateway.csv", **measured_window)
@@ -68,16 +82,33 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
         and (float(lifecycle_reuse_raw) > 0.0 or lifecycle_reuse_measurement)
         else None
     )
+    required_tables = (
+        (
+            "agent_per_turn.csv",
+            "agent_per_tool.csv",
+            "resource_samples.csv",
+        )
+        if has_agent_profile
+        else REQUIRED_PER_AGENT_TABLES
+    )
     missing_tables = [
         name
-        for name in REQUIRED_PER_AGENT_TABLES
+        for name in required_tables
         if not (tables / name).exists() or (tables / name).stat().st_size == 0
     ]
     if backend_table is None or not backend_table.exists() or backend_table.stat().st_size == 0:
         missing_tables.append("backend_calls.csv")
-    tool_ms = [float(row.get("duration_ms") or 0) for row in tools]
+    measured_tools = agent_tools if has_agent_profile else tools
+    tool_ms = [float(row.get("duration_ms") or 0) for row in measured_tools]
     app_ms = [float(row.get("elapsed_ms") or 0) for row in events]
-    tool_errors = sum(row.get("error_category") not in (None, "") for row in tools)
+    tool_errors = (
+        sum(str(row.get("status") or "") != "ok" for row in measured_tools)
+        if has_agent_profile
+        else sum(row.get("error_category") not in (None, "") for row in measured_tools)
+    )
+    measured_turns = agent_turns if has_agent_profile else timing
+    turns_count = len(measured_turns)
+    tool_count = len(measured_tools)
     target_url = str(driver_summary.get("target_url") or "")
     target_host = target_url.split("//", 1)[-1].split(":", 1)[0]
     agent = str(metadata.get("agent") or target_host or "trace-replay-openclaw-agent-1")
@@ -96,14 +127,15 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
         "measured_start_unix": driver_summary.get("start_unix"),
         "measured_end_unix": driver_summary.get("end_unix"),
         "trace": trace.name,
+        "measurement_source": "agent_native" if has_agent_profile else "jaeger",
         "session_id": session,
         "workload": workload,
         "backend_fidelity": backend_fidelity,
         "agent": agent,
-        "turns": len(timing),
-        "tool_calls": len(tools),
+        "turns": turns_count,
+        "tool_calls": tool_count,
         "tool_errors": tool_errors,
-        "successful_tool_calls": max(0, len(tools) - tool_errors),
+        "successful_tool_calls": max(0, len(measured_tools) - tool_errors),
         "tool_failure_calls": tool_errors,
         "openshell_exec_span_count": openshell_exec_span_count,
         "backend_kind": backend_kind,
@@ -123,11 +155,26 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
         "sandbox_request_to_first_action_ms": lifecycle.get("sandbox_request_to_first_action_ms"),
         "per_agent_table_status": "complete" if not missing_tables else "incomplete",
         "missing_per_agent_tables": ";".join(missing_tables),
-        "harness_ms": max((float(row.get("harness_total_ms") or 0) for row in timing), default=0),
-        "model_total_ms": sum(float(row.get("model_call_total_ms") or 0) for row in timing),
-        "context_total_ms": sum(float(row.get("context_assembly_ms") or 0) for row in timing),
-        "response_total_ms": sum(float(row.get("response_processing_ms") or 0) for row in timing),
-        "sandbox_total_ms": sum(float(row.get("sandbox_exec_ms") or 0) for row in timing),
+        "harness_ms": (
+            max((float(row.get("harness_total_ms") or 0) for row in timing), default=0)
+            if not has_agent_profile
+            else None
+        ),
+        "model_total_ms": sum(
+            float(row.get("model_call_ms" if has_agent_profile else "model_call_total_ms") or 0)
+            for row in measured_turns
+        ),
+        "context_total_ms": sum(
+            float(row.get("context_assembly_ms") or 0) for row in measured_turns
+        ),
+        "response_total_ms": sum(
+            float(row.get("response_processing_ms") or 0) for row in measured_turns
+        ),
+        "sandbox_total_ms": (
+            None
+            if has_agent_profile
+            else sum(float(row.get("sandbox_exec_ms") or 0) for row in timing)
+        ),
         "tool_p50_ms": statistics.median(tool_ms) if tool_ms else None,
         "tool_p95_ms": percentile(tool_ms, 0.95),
         "backend_mean_ms": statistics.mean(app_ms) if app_ms else None,
@@ -150,6 +197,13 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
         "cgroup_openclaw_working_set_peak_mib": cgroup_openclaw.get("memory_working_set_peak_mib"),
         "cgroup_openclaw_anon_peak_mib": cgroup_openclaw.get("memory_anon_peak_mib"),
         "cgroup_openclaw_inactive_file_peak_mib": cgroup_openclaw.get("memory_inactive_file_peak_mib"),
+        "cgroup_agent_container_cpu_peak_cores": cgroup_agent["cpu_peak_cores"],
+        "cgroup_agent_container_cpu_mean_cores": cgroup_agent["cpu_mean_cores"],
+        "cgroup_agent_container_memory_peak_mib": cgroup_agent["memory_peak_mib"],
+        "cgroup_agent_container_memory_mean_mib": cgroup_agent["memory_mean_mib"],
+        "cgroup_agent_container_working_set_peak_mib": cgroup_agent.get("memory_working_set_peak_mib"),
+        "cgroup_agent_container_anon_peak_mib": cgroup_agent.get("memory_anon_peak_mib"),
+        "cgroup_agent_container_inactive_file_peak_mib": cgroup_agent.get("memory_inactive_file_peak_mib"),
         "cgroup_openshell_sandbox_cpu_peak_cores": cgroup_sandbox["cpu_peak_cores"],
         "cgroup_openshell_sandbox_cpu_mean_cores": cgroup_sandbox["cpu_mean_cores"],
         "cgroup_openshell_sandbox_memory_peak_mib": cgroup_sandbox["memory_peak_mib"],
@@ -162,6 +216,7 @@ def summarize_trace(trace: Path) -> dict[str, Any]:
         "cgroup_openshell_gateway_working_set_peak_mib": cgroup_openshell_gw.get("memory_working_set_peak_mib"),
         "cgroup_openshell_sandbox_memory_mean_mib": cgroup_sandbox["memory_mean_mib"],
         "cgroup_openclaw_samples": cgroup_openclaw["samples"],
+        "cgroup_agent_container_samples": cgroup_agent["samples"],
         "cgroup_openshell_sandbox_samples": cgroup_sandbox["samples"],
         "functional_conformance_status": str(load(trace / "functional_conformance.json", {}).get("status") or "MISSING"),
         "functional_conformance_failures": ";".join(

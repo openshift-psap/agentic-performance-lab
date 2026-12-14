@@ -23,9 +23,9 @@ response processing against a simulator that returns the recorded response at a
 configurable pace -- and tool calls take the ordinary route into an OpenShell
 sandbox and out to the workload backend.
 
-OpenTelemetry spans, CPU and memory samples, and tool and sandbox metrics are
-correlated per turn, so the answer is "this stage, this much" rather than a
-single end-to-end number.
+Agent telemetry (OpenTelemetry or adapter-provided observer events), CPU and
+memory samples, and tool and sandbox metrics are correlated per turn, so the
+answer is "this stage, this much" rather than a single end-to-end number.
 
 | Workload | Backend | What it stresses |
 | --- | --- | --- |
@@ -100,6 +100,20 @@ Service and its `model_endpoint`, and authenticates with `token_secret`
 restores its configuration afterward; `rebind: "none"` changes nothing and
 requires the live endpoint to already point at this run. See
 `config/attached-agent.example.json`.
+
+Agent APIs connect through the abstract `AgentAdapter` contract in
+`src/trace_replay_sim/harnesses.py`. The built-in `openclaw` adapter keeps its
+Responses API behavior; `openai-compatible` supports other chat-completions
+agents; and `hermes` uses the Hermes API Server's `/v1/chat/completions`
+endpoint. Hermes defaults to port `8642` and model `hermes-agent`. The driver
+assigns a separate `X-Hermes-Session-Id` to each replay and reuses it across
+that replay's client turns, so the agent can retain conversation history. The
+Hermes adapter is identified from `/v1/capabilities` when discovery probes an
+agent. See the [Hermes API Server documentation](
+https://hermesagent.com/docs/user-guide/features/api-server).
+
+The Hermes observer plugin and shared telemetry profile contract are described
+in [docs/agent-adapters.md](docs/agent-adapters.md).
 
 For SWE, the slot needs the matching task image, pinned checkout, and command
 mappings. A compatible workspace with local changes is archived under the run's

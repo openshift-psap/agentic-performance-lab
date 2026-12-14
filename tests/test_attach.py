@@ -120,10 +120,28 @@ def test_manifest_parses_agent_and_defaults(tmp_path):
     assert agent.pod_selector == "app=my-agent"
     assert agent.container == "gateway"
     assert agent.jaeger_service == "openclaw-gateway-shell"
+    assert agent.telemetry_file is None
     assert agent.driver_url("ns") == "http://my-agent.ns.svc.cluster.local:18790"
 
 
-@pytest.mark.parametrize("field", ["deployment", "model"])
+def test_manifest_accepts_absolute_agent_telemetry_path(tmp_path):
+    agent = attach.load_attached_agents(
+        _manifest(tmp_path, harness="hermes", telemetry_file="/var/lib/hermes/events.jsonl")
+    )[0]
+
+    assert agent.telemetry_file == "/var/lib/hermes/events.jsonl"
+
+
+@pytest.mark.parametrize(
+    "telemetry_file",
+    ["events.jsonl", "", 42, "/var/lib/../events.jsonl", "/var/lib/\x00events.jsonl"],
+)
+def test_manifest_rejects_invalid_agent_telemetry_path(tmp_path, telemetry_file):
+    with pytest.raises(attach.AttachError, match="telemetry_file"):
+        attach.load_attached_agents(_manifest(tmp_path, telemetry_file=telemetry_file))
+
+
+@pytest.mark.parametrize("field", ["deployment"])
 def test_manifest_requires_connection_fields(tmp_path, field):
     path = _manifest(tmp_path)
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -131,6 +149,43 @@ def test_manifest_requires_connection_fields(tmp_path, field):
     path.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(attach.AttachError, match=field):
         attach.load_attached_agents(path)
+
+
+def test_hermes_defaults_come_from_its_adapter(tmp_path):
+    path = _manifest(tmp_path, harness="hermes")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["agents"][0].pop("model")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    agent = attach.load_attached_agents(path)[0]
+
+    assert agent.harness == "hermes"
+    assert agent.model == "hermes-agent"
+    assert agent.port == 8642
+
+
+def test_hermes_requires_api_server_key_source():
+    with pytest.raises(attach.AttachError, match="API_SERVER_KEY"):
+        attach.parse_attached_agents([{"deployment": "agent", "harness": "hermes"}])
+
+
+def test_hermes_accepts_api_server_key_secret_reference():
+    [agent] = attach.parse_attached_agents(
+        [
+            {
+                "deployment": "agent",
+                "harness": "hermes",
+                "token_secret": {"name": "hermes-auth", "key": "api-server-key"},
+            }
+        ]
+    )
+
+    assert agent.token_secret == attach.TokenSecret("hermes-auth", "api-server-key")
+
+
+def test_manifest_rejects_unknown_harness(tmp_path):
+    with pytest.raises(attach.AttachError, match="unsupported harness"):
+        attach.load_attached_agents(_manifest(tmp_path, harness="unknown-agent"))
 
 
 def test_manifest_rejects_rebind_without_endpoint(tmp_path):
@@ -191,6 +246,26 @@ def test_rebind_and_restore_round_trip(tmp_path):
     attach.restore_model_endpoint(cluster, agent, previous)
     assert cluster.configmaps["my-agent-config"]["data"]["openclaw.json"] == original
     assert cluster.restarts == 2
+
+
+def test_live_base_urls_accepts_hermes_yaml_config(tmp_path):
+    expected_base_url = "http://mock:8080/v1"
+    agent = attach.load_attached_agents(
+        _manifest(
+            tmp_path,
+            harness="hermes",
+            model_endpoint={
+                "configmap": "my-agent-config",
+                "key": "config.yaml",
+                "path": "model.base_url",
+                "live_file": "/opt/data/config.yaml",
+            },
+        )
+    )[0]
+    cluster = FakeCluster()
+    cluster.run = lambda _args, **_kwargs: f"model:\n  base_url: {expected_base_url}\n"
+
+    assert attach.live_base_urls(cluster, agent) == [expected_base_url]
 
 
 @pytest.mark.parametrize("policy", ["none", "forbid"])
